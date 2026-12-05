@@ -1,0 +1,638 @@
+export type LanguageId =
+  | "arabic"
+  | "turkish"
+  | "english"
+  | "french"
+  | "spanish"
+  | "urdu"
+  | "german"
+  | "italian"
+  | "portuguese"
+  | "russian"
+  | "japanese"
+  | "korean";
+
+export type BaseVoiceId = "Kore" | "Zephyr" | "Puck" | "Charon" | "Fenrir";
+export type UiLang = "ar" | "en";
+export type EmotionId =
+  | "touching"
+  | "sad"
+  | "calm"
+  | "enthusiastic"
+  | "documentary"
+  | "news"
+  | "poetry";
+export type PaceId = "very_slow" | "slow" | "normal" | "fast";
+export type BuiltInMusicId = "none" | "sad" | "touching" | "documentary" | "calm" | "custom";
+
+export interface LanguageOption {
+  id: LanguageId;
+  dir: "rtl" | "ltr";
+  useUrduFont: boolean;
+  nativeName: string;
+  arName: string;
+  enName: string;
+  defaultSample: string;
+  speaker2DefaultSample: string;
+}
+
+export interface VoicePersona {
+  id: string;
+  baseVoice: BaseVoiceId;
+  gender: "female" | "male";
+  arName: string;
+  enName: string;
+  arDescription: string;
+  enDescription: string;
+  arBestFor: string;
+  enBestFor: string;
+  personaHint: string;
+}
+
+export interface EmotionOption {
+  id: EmotionId;
+  arLabel: string;
+  enLabel: string;
+}
+
+export interface PaceOption {
+  id: PaceId;
+  arLabel: string;
+  enLabel: string;
+  multiplierLabel: string;
+}
+
+export interface PausePreset {
+  seconds: number;
+  arLabel: string;
+  enLabel: string;
+  token: string;
+}
+
+export interface MusicPreset {
+  id: BuiltInMusicId;
+  arLabel: string;
+  enLabel: string;
+}
+
+export interface SamplePhrase {
+  id: string;
+  language: LanguageId;
+  emotion: EmotionId;
+  mode: "single" | "dialogue";
+  arTitle: string;
+  enTitle: string;
+  arTranslation: string;
+  enTranslation: string;
+  text: string;
+  speaker2Text?: string;
+}
+
+export const MAX_CHAR_LIMIT = 25000;
+export const CHUNK_SIZE_CHARS = 3400;
+
+export const PAUSE_PRESETS: PausePreset[] = [
+  { seconds: 0.5, arLabel: "وقفة 0.5 ث", enLabel: "0.5s Pause", token: "[pause:0.5s]" },
+  { seconds: 1, arLabel: "وقفة 1 ث", enLabel: "1s Pause", token: "[pause:1s]" },
+  { seconds: 2, arLabel: "وقفة 2 ث", enLabel: "2s Pause", token: "[pause:2s]" },
+  { seconds: 3, arLabel: "وقفة 3 ث", enLabel: "3s Pause", token: "[pause:3s]" },
+  { seconds: 5, arLabel: "وقفة 5 ث", enLabel: "5s Pause", token: "[pause:5s]" },
+];
+
+export const MUSIC_PRESETS: MusicPreset[] = [
+  { id: "none", arLabel: "بدون موسيقى", enLabel: "No Music" },
+  { id: "sad", arLabel: "موسيقى حزينة", enLabel: "Sad" },
+  { id: "touching", arLabel: "موسيقى مؤثرة", enLabel: "Touching" },
+  { id: "documentary", arLabel: "موسيقى وثائقية", enLabel: "Documentary" },
+  { id: "calm", arLabel: "موسيقى هادئة", enLabel: "Calm" },
+  { id: "custom", arLabel: "رفع ملف موسيقي", enLabel: "Custom File" },
+];
+
+export const STUDIO_LANGUAGES: LanguageOption[] = [
+  {
+    id: "arabic",
+    dir: "rtl",
+    useUrduFont: false,
+    nativeName: "العربية",
+    arName: "العربية",
+    enName: "Arabic",
+    defaultSample:
+      "في صمت الليل تتجلى الذكريات، [pause:1s] وتبقى الكلمات الصادقة جسراً يربط القلوب مهما باعدت بينها المسافات.",
+    speaker2DefaultSample:
+      "صدقت، فالصوت الدافئ يمنح الحكاية روحاً تجعل المستمع يعيش كل تفصيلها.",
+  },
+  {
+    id: "turkish",
+    dir: "ltr",
+    useUrduFont: false,
+    nativeName: "Türkçe",
+    arName: "التركية",
+    enName: "Turkish",
+    defaultSample:
+      "Bazı hikâyeler kelimelere sığmaz; [pause:1s] ancak kalpten gelen bir sesle anlatıldığında yüzyıllar boyunca yaşamaya devam eder.",
+    speaker2DefaultSample:
+      "Haklısın, özellikle sabah sessizliğinde bu satırları dinlemek insana derin bir huzur veriyor.",
+  },
+  {
+    id: "english",
+    dir: "ltr",
+    useUrduFont: false,
+    nativeName: "English",
+    arName: "الإنجليزية",
+    enName: "English",
+    defaultSample:
+      "Across distant valleys and quiet oceans, [pause:1s] every human voice carries a memory waiting to be heard and remembered.",
+    speaker2DefaultSample:
+      "And when told with honesty and warmth, even the simplest story can move people everywhere.",
+  },
+  {
+    id: "french",
+    dir: "ltr",
+    useUrduFont: false,
+    nativeName: "Français",
+    arName: "الفرنسية",
+    enName: "French",
+    defaultSample:
+      "Dans le silence du matin, [pause:1s] chaque mot prononcé avec sincérité éclaire l'histoire et touche profondément le cœur.",
+    speaker2DefaultSample:
+      "C'est vrai, une narration calme et expressive donne immédiatement vie aux images.",
+  },
+  {
+    id: "spanish",
+    dir: "ltr",
+    useUrduFont: false,
+    nativeName: "Español",
+    arName: "الإسبانية",
+    enName: "Spanish",
+    defaultSample:
+      "Hay momentos en la historia que solo cobran vida [pause:1s] cuando una voz serena nos recuerda lo que realmente importa.",
+    speaker2DefaultSample:
+      "Totalmente de acuerdo, la emoción en la voz convierte cualquier relato en un recuerdo inolvidable.",
+  },
+  {
+    id: "urdu",
+    dir: "rtl",
+    useUrduFont: true,
+    nativeName: "اردو",
+    arName: "الأردية",
+    enName: "Urdu",
+    defaultSample:
+      "کچھ کہانیاں وقت کے ساتھ خاموش ہو جاتی ہیں، [pause:1s] مگر سچے جذبے سے بیان کی گئی آواز صدیوں تک دلوں میں زندہ رہتی ہے۔",
+    speaker2DefaultSample:
+      "بالکل درست، پرخلوص لہجہ ہر جملے کو ایک نئی روح اور گہرائی عطا کرتا ہے۔",
+  },
+  {
+    id: "german",
+    dir: "ltr",
+    useUrduFont: false,
+    nativeName: "Deutsch",
+    arName: "الألمانية",
+    enName: "German",
+    defaultSample:
+      "In der Stille des Augenblicks [pause:1s] trägt jede ruhige Stimme eine Geschichte, die weit über die Zeit hinausreicht.",
+    speaker2DefaultSample:
+      "Genau das verleiht dokumentarischen Erzählungen ihre besondere Tiefe und Glaubwürdigkeit.",
+  },
+  {
+    id: "italian",
+    dir: "ltr",
+    useUrduFont: false,
+    nativeName: "Italiano",
+    arName: "الإيطالية",
+    enName: "Italian",
+    defaultSample:
+      "Nel silenzio della sera, [pause:1s] ogni parola pronunciata con sincerità diventa un ponte tra le emozioni e la memoria.",
+    speaker2DefaultSample:
+      "È vero, il tono giusto trasforma una semplice frase in un racconto indimenticabile.",
+  },
+  {
+    id: "portuguese",
+    dir: "ltr",
+    useUrduFont: false,
+    nativeName: "Português",
+    arName: "البرتغالية",
+    enName: "Portuguese",
+    defaultSample:
+      "No silêncio do amanhecer, [pause:1s] uma voz serena e verdadeira consegue despertar lembranças que o tempo não apagou.",
+    speaker2DefaultSample:
+      "Sem dúvida, a emoção na narração aproxima o ouvinte de cada detalhe da história.",
+  },
+  {
+    id: "russian",
+    dir: "ltr",
+    useUrduFont: false,
+    nativeName: "Русский",
+    arName: "الروسية",
+    enName: "Russian",
+    defaultSample:
+      "В тишине уходящего дня [pause:1s] искренний голос оживляет воспоминания и делает каждую историю по-настоящему близкой.",
+    speaker2DefaultSample:
+      "Согласен, выразительная интонация помогает прочувствовать каждое слово.",
+  },
+  {
+    id: "japanese",
+    dir: "ltr",
+    useUrduFont: false,
+    nativeName: "日本語",
+    arName: "اليابانية",
+    enName: "Japanese",
+    defaultSample:
+      "静かな夜の中で、 [pause:1s] 心から語られる言葉は時代を超えて人々の記憶に深く響き続けます。",
+    speaker2DefaultSample:
+      "そうですね、落ち着いた語り口が物語に温かみを与えてくれます。",
+  },
+  {
+    id: "korean",
+    dir: "ltr",
+    useUrduFont: false,
+    nativeName: "한국어",
+    arName: "الكورية",
+    enName: "Korean",
+    defaultSample:
+      "고요한 새벽의 공기 속에서 [pause:1s] 진심을 담은 목소리는 오랜 시간이 지나도 잊히지 않는 울림을 남깁니다.",
+    speaker2DefaultSample:
+      "맞아요, 차분하고 따뜻한 어조가 이야기에 깊은 여운을 더해줍니다.",
+  },
+];
+
+export const VOICE_PERSONAS: VoicePersona[] = [
+  {
+    id: "tariq-doc",
+    baseVoice: "Charon",
+    gender: "male",
+    arName: "طارق — صوت رجولي وثائقي عميق",
+    enName: "Tariq — Deep Documentary Male",
+    arDescription: "صوت رجولي رخيم ووقور يمنح المشاهد الوثائقية والتاريخية هيبة وعمقاً",
+    enDescription: "Deep, grounded male timbre crafted for documentary narration",
+    arBestFor: "الوثائقيات · التاريخ · السرد الملحمي",
+    enBestFor: "Documentaries · History · Narration",
+    personaHint: "Mature male documentary narrator with deep resonant chest tone and measured gravitas",
+  },
+  {
+    id: "omar-story",
+    baseVoice: "Fenrir",
+    gender: "male",
+    arName: "عمر — صوت رجولي وجداني مؤثر",
+    enName: "Omar — Emotional Storyteller Male",
+    arDescription: "نبرة دافئة ومؤثرة تناسب القصص الإنسانية والمقاطع الحزينة",
+    enDescription: "Warm, empathetic male voice ideal for poignant human stories",
+    arBestFor: "القصص المؤثرة · الحزن · الدراما",
+    enBestFor: "Emotional Stories · Sad · Drama",
+    personaHint: "Compassionate male storyteller with soft breathy warmth and heartfelt emotion",
+  },
+  {
+    id: "bilal-calm",
+    baseVoice: "Charon",
+    gender: "male",
+    arName: "بلال — صوت رجولي هادئ ومتزن",
+    enName: "Bilal — Calm Reflective Male",
+    arDescription: "نبرة هادئة صافية تناسب القراءة التعليمية والخواطر الليلية",
+    enDescription: "Gentle, composed male voice suited for calm reflection and teaching",
+    arBestFor: "الهدوء · التأمل · البودكاست",
+    enBestFor: "Calm · Mindfulness · Podcasts",
+    personaHint: "Gentle, calm adult male voice with soothing even pacing and soft edges",
+  },
+  {
+    id: "karim-host",
+    baseVoice: "Puck",
+    gender: "male",
+    arName: "كريم — صوت رجولي حماسي ومشرق",
+    enName: "Karim — Enthusiastic Presenter Male",
+    arDescription: "صوت شبابي واضح ونشيط للمحتوى الحماسي والحوارات",
+    enDescription: "Bright, energetic young male voice for inspiring videos and hosts",
+    arBestFor: "الحماس · التقديم · الإعلانات",
+    enBestFor: "Enthusiastic · Hosting · Promos",
+    personaHint: "Crisp, vibrant young adult male presenter with engaging upward energy",
+  },
+  {
+    id: "salma-doc",
+    baseVoice: "Kore",
+    gender: "female",
+    arName: "سلمى — صوت نسائي عميق للوثائقيات",
+    enName: "Salma — Deep Documentary Female",
+    arDescription: "صوت نسائي دافئ ومتزن بوضوح عالٍ للسرد الوثائقي المؤثر",
+    enDescription: "Warm, poised female narrator built for heartfelt documentaries",
+    arBestFor: "الوثائقيات · السرد · الثقافة",
+    enBestFor: "Documentaries · Culture · Narration",
+    personaHint: "Warm, poised adult female documentary narrator with rich clarity",
+  },
+  {
+    id: "layla-poem",
+    baseVoice: "Zephyr",
+    gender: "female",
+    arName: "ليلى — صوت نسائي هادئ وشجي",
+    enName: "Layla — Calm Poetic Female",
+    arDescription: "نبرة ناعمة ورقيقة مناسبة للشعر والمشاهد الحزينة والوجدانية",
+    enDescription: "Soft, tender female timbre tailored for poetry and emotional scenes",
+    arBestFor: "الحزن · الهدوء · الخواطر المؤثرة",
+    enBestFor: "Sad · Calm · Poetic Reflection",
+    personaHint: "Soft, delicate female voice with tender emotional vulnerability and lyrical flow",
+  },
+  {
+    id: "noor-news",
+    baseVoice: "Kore",
+    gender: "female",
+    arName: "نور — صوت نسائي إعلامي رصين",
+    enName: "Noor — Crisp Broadcast Female",
+    arDescription: "صوت إذاعي دقيق وواضح المخارج للتقارير الإخبارية والشروحات",
+    enDescription: "Crisp, authoritative female broadcast voice for news and explainers",
+    arBestFor: "الأخبار · التقارير · الشروحات",
+    enBestFor: "News · Reports · Explainers",
+    personaHint: "Articulate, confident female broadcast journalist with crisp diction",
+  },
+  {
+    id: "yasmin-vivid",
+    baseVoice: "Zephyr",
+    gender: "female",
+    arName: "ياسمين — صوت نسائي حماسي ومشرق",
+    enName: "Yasmin — Enthusiastic Bright Female",
+    arDescription: "صوت نسائي حيوي ومعبّر للحكايات المشوقة والمقدمات الحماسية",
+    enDescription: "Lively, expressive female voice for uplifting intros and storytelling",
+    arBestFor: "الحماس · الحوارات · القصص",
+    enBestFor: "Enthusiastic · Dialogue · Storytelling",
+    personaHint: "Bright, expressive female voice with warm enthusiasm and lively inflection",
+  },
+];
+
+export const EMOTION_OPTIONS: EmotionOption[] = [
+  { id: "touching", arLabel: "مؤثر ووجداني", enLabel: "Touching" },
+  { id: "documentary", arLabel: "وثائقي عميق", enLabel: "Documentary" },
+  { id: "sad", arLabel: "حزين وشجي", enLabel: "Sad" },
+  { id: "calm", arLabel: "هادئ وتأملي", enLabel: "Calm" },
+  { id: "enthusiastic", arLabel: "حماسي وملهم", enLabel: "Enthusiastic" },
+  { id: "news", arLabel: "إخباري رسمي", enLabel: "News" },
+  { id: "poetry", arLabel: "إلقاء أدبي", enLabel: "Poetry" },
+];
+
+export const PACE_OPTIONS: PaceOption[] = [
+  { id: "very_slow", arLabel: "بطيء جداً", enLabel: "Very Slow", multiplierLabel: "0.80x" },
+  { id: "slow", arLabel: "بطيء", enLabel: "Slow", multiplierLabel: "0.90x" },
+  { id: "normal", arLabel: "طبيعي", enLabel: "Normal", multiplierLabel: "1.00x" },
+  { id: "fast", arLabel: "سريع", enLabel: "Fast", multiplierLabel: "1.15x" },
+];
+
+export const SAMPLE_PHRASES: SamplePhrase[] = [
+  {
+    id: "ar-touching",
+    language: "arabic",
+    emotion: "touching",
+    mode: "single",
+    arTitle: "سرد عربي وثائقي مؤثر",
+    enTitle: "Touching Arabic Documentary",
+    arTranslation: "نص عربي تأملي مع وقفات درامية جاهز للتعليق الصوتي.",
+    enTranslation: "Reflective Arabic narration with dramatic pauses.",
+    text: "حين يمرّ الزمن بصمت، [pause:1s] ندرك أن اللحظات البسيطة والقلوب الرحيمة هي الأثر الأبقى في ذاكرة الإنسان.",
+  },
+  {
+    id: "tr-doc",
+    language: "turkish",
+    emotion: "documentary",
+    mode: "single",
+    arTitle: "مقدمة وثائقية باللغة التركية",
+    enTitle: "Turkish Documentary Intro",
+    arTranslation:
+      "بعض الحكايات لا تتسع لها الكلمات، لكنها حين تُروى بصوت صادق تبقى حية عبر القرون.",
+    enTranslation:
+      "Some stories cannot fit into words alone, yet when told with a voice from the heart they live for centuries.",
+    text: "Bazı hikâyeler kelimelere sığmaz; [pause:1s] ancak kalpten gelen bir sesle anlatıldığında yüzyıllar boyunca yaşamaya devam eder.",
+  },
+  {
+    id: "en-doc",
+    language: "english",
+    emotion: "sad",
+    mode: "single",
+    arTitle: "مشهد وثائقي إنجليزي حزين",
+    enTitle: "Poignant English Documentary",
+    arTranslation:
+      "تحت سماء الخريف الهادئة، لا تزال البيوت الحجرية الخالية تحتفظ بأصداء من سكنوا هذا الوادي يوماً.",
+    enTranslation:
+      "Beneath the quiet autumn sky, the empty stone houses still hold the echoes of those who once called this valley home.",
+    text: "Beneath the quiet autumn sky, [pause:1s] the empty stone houses still hold the echoes of those who once called this valley home.",
+  },
+  {
+    id: "fr-calm",
+    language: "french",
+    emotion: "calm",
+    mode: "single",
+    arTitle: "تأمل هادئ بالفرنسية",
+    enTitle: "Calm French Narration",
+    arTranslation: "في هدوء الفجر تتنفس الطبيعة ببطء، ويذكرنا كل شعاع أن البداية الجديدة ممكنة دائماً.",
+    enTranslation: "In the quiet dawn, nature breathes slowly and every ray reminds us a new beginning is possible.",
+    text: "Dans la douceur de l'aube, [pause:1s] la nature respire lentement et chaque rayon rappelle qu'un nouveau départ reste toujours possible.",
+  },
+  {
+    id: "es-enthusiastic",
+    language: "spanish",
+    emotion: "enthusiastic",
+    mode: "single",
+    arTitle: "رسالة ملهمة بالإسبانية",
+    enTitle: "Inspiring Spanish Narration",
+    arTranslation: "كل خطوة شجاعة تفتح طريقاً جديداً نحو المستقبل الذي نحلم ببنائه معاً.",
+    enTranslation: "Every brave step opens a new path toward the future we dream of building together.",
+    text: "Cada paso valiente abre un camino nuevo [pause:0.5s] hacia el futuro que soñamos construir juntos, con pasión y esperanza.",
+  },
+  {
+    id: "ur-poetry",
+    language: "urdu",
+    emotion: "poetry",
+    mode: "single",
+    arTitle: "إلقاء أدبي باللغة الأردية",
+    enTitle: "Literary Urdu Recitation",
+    arTranslation: "بعض الأصوات تمنح الكلمات حياةً وعمقاً يبقى أثره في الوجدان طويلاً.",
+    enTranslation: "Some voices breathe timeless life and depth into words.",
+    text: "خودی کو کر بلند اتنا کہ ہر تقدیر سے پہلے، [pause:1s] خدا بندے سے خود پوچھے بتا تیری رضا کیا ہے۔",
+  },
+];
+
+export const UI_COPY = {
+  ar: {
+    brand: "استوديو الصوت العالمي",
+    navStudio: "الاستوديو",
+    navExamples: "نماذج",
+    navVoices: "الأصوات",
+    navHistory: "السجل",
+    navCta: "توليد الصوت",
+    themeToLight: "الوضع النهاري",
+    themeToDark: "الوضع الليلي",
+    heroTitle: "استوديو التعليق الصوتي العالمي بجميع اللغات",
+    heroSubtitle:
+      "حوّل نصوصك حتى 25,000 حرف إلى تعليق صوتي احترافي باللغة التي تختارها، مع وقفات الصمت الدرامية، ضبط المشاعر، ودمج الموسيقى الخلفية في ملف واحد.",
+    modeSingle: "متحدث واحد",
+    modeDialogue: "حوار ثنائي",
+    languageLabel: "لغة التوليد الصوتي",
+    translateToggleLabel: "تفعيل الترجمة الفورية",
+    translatePlaceholder:
+      "اكتب بأي لغة وسيتم ترجمتها فوراً إلى اللغة المختارة أدناه مع الحفاظ على وقفات الصمت...",
+    translateBtn: "ترجمة فورية",
+    translating: "جاري الترجمة...",
+    transliterationLabel: "النطق الصوتي التقريبي",
+    detectedLabel: "اللغة المكتشفة",
+    textLabel: "النص الصوتي",
+    speaker1Label: "المتحدث الأول",
+    speaker2Label: "المتحدث الثاني",
+    pausesLabel: "إدراج وقفة صمت عند المؤشر (اختياري):",
+    importFileBtn: "استيراد ملف",
+    importTruncatedNotice: "تم استيراد النص واقتصاره على الحد الأقصى (25,000 حرف).",
+    clearPausesBtn: "إزالة الوقفات",
+    clearBtn: "مسح",
+    copyBtn: "نسخ",
+    copied: "تم النسخ",
+    wordsUnit: "كلمة",
+    estDurationLabel: "المدة التقريبية",
+    pausesSummaryLabel: "وقفات صمت",
+    secondsUnit: "ث",
+    shortcutHint: "Ctrl + Enter للتوليد",
+    charsLimitNotice: "سيتم معالجة النص الطويل تلقائياً عبر",
+    chunksUnit: "أجزاء مدمجة بسلاسة",
+    tabVoice: "الأصوات",
+    tabEmotion: "المشاعر والسرعة",
+    tabMusic: "الموسيقى الخلفية",
+    voiceSectionTitle: "الأصوات والمشاعر وسرعة النطق",
+    genderAll: "الكل",
+    genderMale: "أصوات رجالية",
+    genderFemale: "أصوات نسائية",
+    voiceLabel: "قائمة الأصوات المتنوعة",
+    voice2Label: "صوت المتحدث الثاني",
+    previewBtn: "معاينة الصوت",
+    previewing: "جاري المعاينة...",
+    emotionLabel: "نبرة المشاعر",
+    paceLabel: "سرعة النطق",
+    customStylePlaceholder: "توجيه إضافي للأداء (اختياري، مثل: نبرة هامسة دافئة)",
+    musicSectionTitle: "الموسيقى الخلفية والدمج الصوتي",
+    musicPresetLabel: "اختر نغمة مدمجة أو ارفع ملفك",
+    musicUploadBtn: "اختيار ملف صوتي (MP3 / WAV / OGG)",
+    musicUploadedLabel: "الملف المرفوع:",
+    musicVolumeLabel: "مستوى صوت الموسيقى",
+    autoDuckingLabel: "خفض تلقائي للموسيقى أثناء الكلام",
+    autoDuckingHint: "يخفض الموسيقى بلطف عند النطق ويرفعها في وقفات الصمت",
+    musicPreviewBtn: "معاينة الموسيقى",
+    musicStopBtn: "إيقاف",
+    musicMixingLabel: "جاري دمج التعليق الصوتي مع الموسيقى الخلفية...",
+    summaryMusicNone: "بدون موسيقى",
+    generateBtn: "توليد التعليق الصوتي",
+    generatingBtn: "جاري التوليد...",
+    cancelBtn: "إلغاء",
+    progressLabel: "جاري معالجة الجزء",
+    ofWord: "من",
+    mergingLabel: "جاري دمج المقاطع الصوتية ووقفات الصمت...",
+    outputTitle: "المقطع الصوتي النهائي",
+    previewAudioTitle: "معاينة صوت المتحدث",
+    outputEmpty:
+      "اكتب النص وأضف وقفات الصمت أو الموسيقى الخلفية حسب رغبتك، ثم اضغط «توليد التعليق الصوتي» للاستماع والتحميل.",
+    downloadWav: "تحميل WAV",
+    play: "تشغيل",
+    pause: "إيقاف مؤقت",
+    skipBack5: "رجوع 5 ثوانٍ",
+    skipForward5: "تقديم 5 ثوانٍ",
+    examplesTitle: "نماذج عالمية جاهزة للتجربة",
+    examplesSubtitle: "انقر على أي نموذج لتحميله في الاستوديو وتجربة النبرة ووقفات الصمت مباشرة.",
+    useExample: "تحميل في الاستوديو",
+    voicesShowcaseTitle: "مكتبة الأصوات المتنوعة (رجال ونساء)",
+    voicesShowcaseSubtitle: "معاينة فورية لأي صوت باللغة والمشاعر المختارة قبل التوليد الكامل.",
+    selectVoice: "اختيار",
+    selectedVoice: "مختار",
+    historyTitle: "السجل المحفوظ",
+    historySubtitle: "يتم حفظ آخر 20 مقطعاً مع نصوصها وإعداداتها محلياً في متصفحك.",
+    historyEmpty: "لا توجد مقاطع محفوظة بعد. سيظهر كل مقطع تولده هنا تلقائياً.",
+    clearHistory: "مسح السجل",
+    replay: "استماع",
+    loadToEditor: "استعادة النص",
+    deleteItem: "حذف",
+    footerNote: "استوديو الصوت العالمي · جميع اللغات · وقفات صمت دقيقة · دمج موسيقي مدمج",
+  },
+  en: {
+    brand: "Global Voice Studio",
+    navStudio: "Studio",
+    navExamples: "Samples",
+    navVoices: "Voices",
+    navHistory: "History",
+    navCta: "Generate Voice",
+    themeToLight: "Light Mode",
+    themeToDark: "Dark Mode",
+    heroTitle: "Universal Multi-Language Voice-Over Studio",
+    heroSubtitle:
+      "Convert up to 25,000 characters into expressive speech in any language with timed dramatic pauses, emotional controls, and integrated background music.",
+    modeSingle: "Single Voice",
+    modeDialogue: "Dual Dialogue",
+    languageLabel: "Voice Language",
+    translateToggleLabel: "Enable Instant Translation",
+    translatePlaceholder:
+      "Write in any language to translate instantly into the selected target language while keeping pause markers...",
+    translateBtn: "Translate",
+    translating: "Translating...",
+    transliterationLabel: "Phonetic Guide",
+    detectedLabel: "Detected Language",
+    textLabel: "Script Input",
+    speaker1Label: "Speaker 1",
+    speaker2Label: "Speaker 2",
+    pausesLabel: "Insert timed pause at cursor (optional):",
+    importFileBtn: "Import File",
+    importTruncatedNotice: "File imported and trimmed to the 25,000 character limit.",
+    clearPausesBtn: "Clear Pauses",
+    clearBtn: "Clear",
+    copyBtn: "Copy",
+    copied: "Copied",
+    wordsUnit: "words",
+    estDurationLabel: "Est. Duration",
+    pausesSummaryLabel: "Pauses",
+    secondsUnit: "s",
+    shortcutHint: "Ctrl + Enter to generate",
+    charsLimitNotice: "Long script will automatically process across",
+    chunksUnit: "seamless segments",
+    tabVoice: "Voices",
+    tabEmotion: "Emotion & Pace",
+    tabMusic: "Background Music",
+    voiceSectionTitle: "Voices, Emotion & Speech Pace",
+    genderAll: "All",
+    genderMale: "Male Voices",
+    genderFemale: "Female Voices",
+    voiceLabel: "Voice Selection",
+    voice2Label: "Second Speaker Voice",
+    previewBtn: "Preview Voice",
+    previewing: "Previewing...",
+    emotionLabel: "Emotional Tone",
+    paceLabel: "Speech Pace",
+    customStylePlaceholder: "Optional delivery note (e.g., Soft reflective whisper)",
+    musicSectionTitle: "Background Music & Mixing",
+    musicPresetLabel: "Choose built-in score or upload audio",
+    musicUploadBtn: "Choose Audio File (MP3 / WAV / OGG)",
+    musicUploadedLabel: "Uploaded file:",
+    musicVolumeLabel: "Music Volume",
+    autoDuckingLabel: "Auto-duck music during speech",
+    autoDuckingHint: "Smoothly lowers music under spoken phrases and swells in pauses",
+    musicPreviewBtn: "Audition Music",
+    musicStopBtn: "Stop",
+    musicMixingLabel: "Mixing voice narration with background music...",
+    summaryMusicNone: "No music",
+    generateBtn: "Generate Voice-Over",
+    generatingBtn: "Synthesizing...",
+    cancelBtn: "Cancel",
+    progressLabel: "Processing segment",
+    ofWord: "of",
+    mergingLabel: "Assembling audio segments and timed pauses...",
+    outputTitle: "Final Audio Output",
+    previewAudioTitle: "Speaker Voice Preview",
+    outputEmpty:
+      "Enter your script, add optional dramatic pauses or background music, and click Generate Voice-Over to listen and download WAV.",
+    downloadWav: "Download WAV",
+    play: "Play",
+    pause: "Pause",
+    skipBack5: "Rewind 5s",
+    skipForward5: "Forward 5s",
+    examplesTitle: "Global Sample Scripts",
+    examplesSubtitle: "Click any sample to load its language, emotional tone, and pause timing into the studio.",
+    useExample: "Load into Studio",
+    voicesShowcaseTitle: "Voice Catalog (Male & Female)",
+    voicesShowcaseSubtitle: "Preview any speaker live in your currently chosen language and emotion.",
+    selectVoice: "Select",
+    selectedVoice: "Selected",
+    historyTitle: "Saved Browser History",
+    historySubtitle: "Your latest 20 generated clips and scripts are saved locally in your browser.",
+    historyEmpty: "No saved clips yet. Every clip you generate appears here automatically.",
+    clearHistory: "Clear History",
+    replay: "Play",
+    loadToEditor: "Load Script",
+    deleteItem: "Delete",
+    footerNote: "Global Voice Studio · Multi-Language · Exact Pauses · Integrated Music Mixing",
+  },
+} as const;

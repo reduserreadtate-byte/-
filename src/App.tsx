@@ -1,0 +1,2275 @@
+import {
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ChangeEvent,
+  type KeyboardEvent,
+} from "react";
+import {
+  AlertCircle,
+  Check,
+  Clock,
+  Copy,
+  Download,
+  Eraser,
+  FileUp,
+  Globe,
+  Headphones,
+  Languages,
+  Loader2,
+  Mic,
+  Moon,
+  Music,
+  Play,
+  RotateCcw,
+  SlidersHorizontal,
+  Square,
+  Sun,
+  Trash2,
+  Upload,
+  Volume2,
+  X,
+} from "lucide-react";
+import { AudioPlayerCard } from "./components/AudioPlayerCard";
+import {
+  CHUNK_SIZE_CHARS,
+  EMOTION_OPTIONS,
+  MAX_CHAR_LIMIT,
+  MUSIC_PRESETS,
+  PACE_OPTIONS,
+  PAUSE_PRESETS,
+  SAMPLE_PHRASES,
+  STUDIO_LANGUAGES,
+  UI_COPY,
+  VOICE_PERSONAS,
+  type BuiltInMusicId,
+  type EmotionId,
+  type LanguageId,
+  type PaceId,
+  type SamplePhrase,
+  type UiLang,
+} from "./data/studioPresets";
+import {
+  decodeUploadedAudioFile,
+  generateMusicPreviewWavBase64,
+  mixVoiceWithBackgroundMusic,
+} from "./utils/audioMixer";
+import {
+  clearAllHistoryClips,
+  deleteHistoryClip,
+  loadCachedPreview,
+  loadHistoryClips,
+  loadSettings,
+  saveCachedPreview,
+  saveHistoryClip,
+  saveSettings,
+  type StoredHistoryClip,
+} from "./utils/storage";
+import {
+  assembleSpeechAndSilenceWav,
+  base64WavToBlob,
+  parseScriptWithPauses,
+  splitTextIntoChunks,
+  stripPauseTokens,
+  type AssemblySegment,
+} from "./utils/wavUtils";
+
+export default function App() {
+  const initialSettings = useMemo(() => loadSettings(), []);
+
+  const [theme, setTheme] = useState<"dark" | "light">(
+    initialSettings.theme === "light" ? "light" : "dark"
+  );
+  const [uiLang, setUiLang] = useState<UiLang>(
+    initialSettings.uiLang === "en" ? "en" : "ar"
+  );
+  const t = UI_COPY[uiLang];
+
+  const [mode, setMode] = useState<"single" | "dialogue">(
+    initialSettings.mode === "dialogue" ? "dialogue" : "single"
+  );
+  const [language, setLanguage] = useState<LanguageId>(
+    (STUDIO_LANGUAGES.some((l) => l.id === initialSettings.language)
+      ? initialSettings.language
+      : "arabic") as LanguageId
+  );
+
+  const defaultLangObj =
+    STUDIO_LANGUAGES.find((l) => l.id === language) ?? STUDIO_LANGUAGES[0];
+
+  const [text, setText] = useState<string>(
+    typeof initialSettings.draftText === "string" && initialSettings.draftText.length > 0
+      ? initialSettings.draftText
+      : defaultLangObj.defaultSample
+  );
+  const [speaker2Text, setSpeaker2Text] = useState<string>(
+    typeof initialSettings.speaker2Text === "string" &&
+      initialSettings.speaker2Text.length > 0
+      ? initialSettings.speaker2Text
+      : defaultLangObj.speaker2DefaultSample
+  );
+
+  const [translationEnabled, setTranslationEnabled] = useState<boolean>(
+    typeof initialSettings.translationEnabled === "boolean"
+      ? initialSettings.translationEnabled
+      : true
+  );
+  const [sourceDraft, setSourceDraft] = useState<string>("");
+  const [transliteration, setTransliteration] = useState<string>("");
+  const [detectedSource, setDetectedSource] = useState<string>("");
+  const [isTranslating, setIsTranslating] = useState<boolean>(false);
+
+  const [genderFilter, setGenderFilter] = useState<"all" | "male" | "female">("all");
+  const [voicePersonaId, setVoicePersonaId] = useState<string>(
+    VOICE_PERSONAS.some((v) => v.id === initialSettings.voicePersonaId)
+      ? (initialSettings.voicePersonaId as string)
+      : "tariq-doc"
+  );
+  const [speaker2PersonaId, setSpeaker2PersonaId] = useState<string>(
+    VOICE_PERSONAS.some((v) => v.id === initialSettings.speaker2PersonaId)
+      ? (initialSettings.speaker2PersonaId as string)
+      : "salma-doc"
+  );
+  const [emotionId, setEmotionId] = useState<EmotionId>(
+    (EMOTION_OPTIONS.some((e) => e.id === initialSettings.emotionId)
+      ? initialSettings.emotionId
+      : "touching") as EmotionId
+  );
+  const [paceId, setPaceId] = useState<PaceId>(
+    (PACE_OPTIONS.some((p) => p.id === initialSettings.paceId)
+      ? initialSettings.paceId
+      : "normal") as PaceId
+  );
+  const [customStyle, setCustomStyle] = useState<string>(
+    initialSettings.customStyle ?? ""
+  );
+
+  // Background music state
+  const [musicId, setMusicId] = useState<BuiltInMusicId>(
+    (MUSIC_PRESETS.some((m) => m.id === initialSettings.musicId) &&
+    initialSettings.musicId !== "custom"
+      ? initialSettings.musicId
+      : "none") as BuiltInMusicId
+  );
+  const [musicVolume, setMusicVolume] = useState<number>(
+    typeof initialSettings.musicVolume === "number"
+      ? Math.max(0, Math.min(100, initialSettings.musicVolume))
+      : 25
+  );
+  const [autoDucking, setAutoDucking] = useState<boolean>(
+    initialSettings.autoDucking !== false
+  );
+  const [inspectorTab, setInspectorTab] = useState<"voice" | "emotion" | "music">("voice");
+  const [customMusicBuffer, setCustomMusicBuffer] = useState<AudioBuffer | null>(null);
+  const [customMusicName, setCustomMusicName] = useState<string>("");
+  const [isPreviewingMusic, setIsPreviewingMusic] = useState<boolean>(false);
+  const [isMixingMusic, setIsMixingMusic] = useState<boolean>(false);
+  const musicPreviewAudioRef = useRef<HTMLAudioElement | null>(null);
+  const musicPreviewUrlRef = useRef<string | null>(null);
+
+  // Generation & Audio output state
+  const [isGenerating, setIsGenerating] = useState<boolean>(false);
+  const [chunkProgress, setChunkProgress] = useState<{
+    current: number;
+    total: number;
+    merging: boolean;
+  } | null>(null);
+  const [previewingVoiceId, setPreviewingVoiceId] = useState<string | null>(null);
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [importNotice, setImportNotice] = useState<string | null>(null);
+
+  const [rawVoiceBase64, setRawVoiceBase64] = useState<string | null>(null);
+  const [finalAudioBase64, setFinalAudioBase64] = useState<string | null>(null);
+  const [skipAutoMix, setSkipAutoMix] = useState<boolean>(false);
+  const [playTriggerId, setPlayTriggerId] = useState<number>(0);
+  const [isCurrentPreview, setIsCurrentPreview] = useState<boolean>(false);
+  const [previewedVoiceLabel, setPreviewedVoiceLabel] = useState<string | null>(null);
+  const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [history, setHistory] = useState<StoredHistoryClip[]>([]);
+
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const speaker2TextareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const activeEditorTargetRef = useRef<"main" | "speaker2">("main");
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const scriptFileInputRef = useRef<HTMLInputElement | null>(null);
+
+  const abortControllerRef = useRef<AbortController | null>(null);
+  const previewCacheRef = useRef<Map<string, string>>(new Map());
+
+  useEffect(() => {
+    const root = document.documentElement;
+    if (theme === "dark") {
+      root.classList.add("dark");
+    } else {
+      root.classList.remove("dark");
+    }
+  }, [theme]);
+
+  useEffect(() => {
+    document.documentElement.lang = uiLang;
+    document.documentElement.dir = uiLang === "ar" ? "rtl" : "ltr";
+  }, [uiLang]);
+
+  useEffect(() => {
+    saveSettings({
+      theme,
+      uiLang,
+      language,
+      mode,
+      voicePersonaId,
+      speaker2PersonaId,
+      emotionId,
+      paceId,
+      customStyle,
+      draftText: text,
+      speaker2Text,
+      translationEnabled,
+      musicId: musicId === "custom" ? "none" : musicId,
+      musicVolume,
+      autoDucking,
+    });
+  }, [
+    theme,
+    uiLang,
+    language,
+    mode,
+    voicePersonaId,
+    speaker2PersonaId,
+    emotionId,
+    paceId,
+    customStyle,
+    text,
+    speaker2Text,
+    translationEnabled,
+    musicId,
+    musicVolume,
+    autoDucking,
+  ]);
+
+  useEffect(() => {
+    loadHistoryClips().then((clips) => {
+      setHistory(clips);
+    });
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (musicPreviewUrlRef.current) {
+        URL.revokeObjectURL(musicPreviewUrlRef.current);
+      }
+    };
+  }, []);
+
+  // Dynamically mix raw voice with active background music & volume (zero API cost!)
+  useEffect(() => {
+    if (!rawVoiceBase64) {
+      setFinalAudioBase64(null);
+      return;
+    }
+
+    if (
+      skipAutoMix ||
+      isCurrentPreview ||
+      musicId === "none" ||
+      musicVolume <= 0 ||
+      (musicId === "custom" && !customMusicBuffer)
+    ) {
+      setFinalAudioBase64(rawVoiceBase64);
+      setIsMixingMusic(false);
+      return;
+    }
+
+    let cancelled = false;
+    setIsMixingMusic(true);
+
+    const timer = window.setTimeout(async () => {
+      try {
+        const mixed = await mixVoiceWithBackgroundMusic({
+          voiceBase64: rawVoiceBase64,
+          musicId,
+          customMusicBuffer,
+          musicVolumePercent: musicVolume,
+          autoDucking,
+        });
+        if (!cancelled) {
+          setFinalAudioBase64(mixed);
+        }
+      } catch (err) {
+        if (!cancelled) {
+          setFinalAudioBase64(rawVoiceBase64);
+          setErrorMessage(
+            err instanceof Error ? err.message : "Failed to mix background music."
+          );
+        }
+      } finally {
+        if (!cancelled) {
+          setIsMixingMusic(false);
+        }
+      }
+    }, 140);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [
+    rawVoiceBase64,
+    skipAutoMix,
+    isCurrentPreview,
+    musicId,
+    customMusicBuffer,
+    musicVolume,
+    autoDucking,
+  ]);
+
+  const activeLanguage = useMemo(
+    () => STUDIO_LANGUAGES.find((l) => l.id === language) ?? STUDIO_LANGUAGES[0],
+    [language]
+  );
+
+  const filteredVoices = useMemo(() => {
+    if (genderFilter === "all") return VOICE_PERSONAS;
+    return VOICE_PERSONAS.filter((v) => v.gender === genderFilter);
+  }, [genderFilter]);
+
+  const activeVoice = useMemo(
+    () => VOICE_PERSONAS.find((v) => v.id === voicePersonaId) ?? VOICE_PERSONAS[0],
+    [voicePersonaId]
+  );
+
+  const activeVoice2 = useMemo(
+    () => VOICE_PERSONAS.find((v) => v.id === speaker2PersonaId) ?? VOICE_PERSONAS[4],
+    [speaker2PersonaId]
+  );
+
+  const activeEmotion = useMemo(
+    () => EMOTION_OPTIONS.find((e) => e.id === emotionId) ?? EMOTION_OPTIONS[0],
+    [emotionId]
+  );
+
+  const activePace = useMemo(
+    () => PACE_OPTIONS.find((p) => p.id === paceId) ?? PACE_OPTIONS[2],
+    [paceId]
+  );
+
+  const activeMusicPreset = useMemo(
+    () => MUSIC_PRESETS.find((m) => m.id === musicId) ?? MUSIC_PRESETS[0],
+    [musicId]
+  );
+
+  const estimatedSpeechSegments = useMemo(() => {
+    const trimmed = text.trim();
+    if (!trimmed) return 0;
+    if (mode === "dialogue") {
+      return splitTextIntoChunks(stripPauseTokens(trimmed), CHUNK_SIZE_CHARS).length;
+    }
+    return parseScriptWithPauses(trimmed, CHUNK_SIZE_CHARS).filter(
+      (s) => s.type === "speech"
+    ).length;
+  }, [text, mode]);
+
+  const scriptMetrics = useMemo(() => {
+    const combined =
+      mode === "dialogue" ? `${text}\n${speaker2Text}`.trim() : text.trim();
+    const clean = stripPauseTokens(combined);
+    const wordCount = clean ? clean.split(/\s+/).filter(Boolean).length : 0;
+
+    const pauseRegex = /\[pause\s*:\s*(\d+(?:\.\d+)?)\s*s?\]/gi;
+    let pauseCount = 0;
+    let pauseTotalSec = 0;
+    let match: RegExpExecArray | null;
+    while ((match = pauseRegex.exec(text)) !== null) {
+      const sec = Number.parseFloat(match[1]);
+      if (Number.isFinite(sec) && sec > 0) {
+        pauseCount += 1;
+        pauseTotalSec += Math.min(30, Math.max(0.1, sec));
+      }
+    }
+
+    const wpm =
+      paceId === "very_slow"
+        ? 105
+        : paceId === "slow"
+        ? 122
+        : paceId === "fast"
+        ? 162
+        : 138;
+    const speechSec = wordCount > 0 ? Math.max(1, Math.round((wordCount / wpm) * 60)) : 0;
+    const totalEstSec = Math.round(speechSec + (mode === "single" ? pauseTotalSec : 0));
+    const estMins = Math.floor(totalEstSec / 60);
+    const estRemSecs = totalEstSec % 60;
+
+    return {
+      wordCount,
+      pauseCount,
+      pauseTotalSec: Math.round(pauseTotalSec * 10) / 10,
+      formattedEstDuration: `${estMins}:${String(estRemSecs).padStart(2, "0")}`,
+    };
+  }, [text, speaker2Text, mode, paceId]);
+
+  const handleLanguageChange = (nextLang: LanguageId) => {
+    setLanguage(nextLang);
+    const preset = STUDIO_LANGUAGES.find((l) => l.id === nextLang);
+    if (preset) {
+      setText(preset.defaultSample);
+      setSpeaker2Text(preset.speaker2DefaultSample);
+      setTransliteration("");
+      setDetectedSource("");
+    }
+    setImportNotice(null);
+    setErrorMessage(null);
+  };
+
+  const handleGenderFilterChange = (nextGender: "all" | "male" | "female") => {
+    setGenderFilter(nextGender);
+    if (nextGender !== "all" && activeVoice.gender !== nextGender) {
+      const firstMatch = VOICE_PERSONAS.find((v) => v.gender === nextGender);
+      if (firstMatch) setVoicePersonaId(firstMatch.id);
+    }
+  };
+
+  const handleInsertPause = (token: string) => {
+    const useSpeaker2 =
+      mode === "dialogue" && activeEditorTargetRef.current === "speaker2";
+    const targetEl = useSpeaker2 ? speaker2TextareaRef.current : textareaRef.current;
+    const currentValue = useSpeaker2 ? speaker2Text : text;
+    const setter = useSpeaker2 ? setSpeaker2Text : setText;
+
+    if (!targetEl) {
+      const next = `${currentValue.trimEnd()} ${token} `.slice(0, MAX_CHAR_LIMIT);
+      setter(next);
+      return;
+    }
+
+    const start = targetEl.selectionStart ?? currentValue.length;
+    const end = targetEl.selectionEnd ?? currentValue.length;
+    const before = currentValue.slice(0, start);
+    const after = currentValue.slice(end);
+    const needsLeadingSpace = before.length > 0 && !/\s$/.test(before);
+    const needsTrailingSpace = after.length > 0 && !/^\s/.test(after);
+
+    const insertion = `${needsLeadingSpace ? " " : ""}${token}${
+      needsTrailingSpace ? " " : " "
+    }`;
+    const updated = `${before}${insertion}${after}`.slice(0, MAX_CHAR_LIMIT);
+    setter(updated);
+
+    requestAnimationFrame(() => {
+      targetEl.focus();
+      const caret = Math.min(updated.length, start + insertion.length);
+      targetEl.setSelectionRange(caret, caret);
+    });
+  };
+
+  const handleClearPauses = () => {
+    const cleanPauses = (val: string) =>
+      val
+        .replace(/[ \t]*\[pause\s*:\s*\d+(?:\.\d+)?\s*s?\][ \t]*/gi, " ")
+        .replace(/ {2,}/g, " ")
+        .trim();
+    setText((prev) => cleanPauses(prev));
+    if (mode === "dialogue") {
+      setSpeaker2Text((prev) => cleanPauses(prev));
+    }
+  };
+
+  const handleImportScriptFile = async (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file) return;
+
+    setErrorMessage(null);
+    setImportNotice(null);
+
+    try {
+      let content = await file.text();
+      if (file.name.toLowerCase().endsWith(".srt")) {
+        content = content
+          .replace(/\r\n/g, "\n")
+          .split("\n")
+          .filter(
+            (line) =>
+              !/^\d+$/.test(line.trim()) &&
+              !/^\d{2}:\d{2}:\d{2}[,.]\d{3}\s*-->/.test(line.trim())
+          )
+          .join("\n")
+          .replace(/\n{3,}/g, "\n\n")
+          .trim();
+      } else {
+        content = content.trim();
+      }
+
+      if (!content) return;
+
+      if (content.length > MAX_CHAR_LIMIT) {
+        setText(content.slice(0, MAX_CHAR_LIMIT));
+        setImportNotice(t.importTruncatedNotice);
+      } else {
+        setText(content);
+      }
+    } catch {
+      setErrorMessage(
+        uiLang === "ar"
+          ? "تعذر قراءة الملف النصي المحدد."
+          : "Could not read the selected text file."
+      );
+    }
+  };
+
+  const handleEditorKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
+    if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+      e.preventDefault();
+      if (!isGenerating && text.trim()) {
+        handleGenerateSpeech();
+      }
+    }
+  };
+
+  const handleMusicFileUpload = async (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setErrorMessage(null);
+
+    try {
+      const decoded = await decodeUploadedAudioFile(file);
+      setCustomMusicBuffer(decoded);
+      setCustomMusicName(file.name);
+      setMusicId("custom");
+    } catch {
+      setErrorMessage(
+        uiLang === "ar"
+          ? "تعذر قراءة الملف الموسيقي المرفوع. يرجى اختيار ملف MP3 أو WAV أو OGG صالح."
+          : "Could not decode the uploaded audio file. Please choose a valid MP3, WAV, or OGG file."
+      );
+    }
+  };
+
+  const handleStopMusicPreview = () => {
+    if (musicPreviewAudioRef.current) {
+      musicPreviewAudioRef.current.pause();
+      musicPreviewAudioRef.current.currentTime = 0;
+    }
+    setIsPreviewingMusic(false);
+  };
+
+  const handleToggleMusicPreview = async () => {
+    if (isPreviewingMusic) {
+      handleStopMusicPreview();
+      return;
+    }
+    if (musicId === "none") return;
+    if (musicId === "custom" && !customMusicBuffer) {
+      fileInputRef.current?.click();
+      return;
+    }
+
+    setErrorMessage(null);
+    setIsPreviewingMusic(true);
+
+    try {
+      const previewWav = await generateMusicPreviewWavBase64({
+        musicId: musicId as Exclude<BuiltInMusicId, "none">,
+        customBuffer: customMusicBuffer,
+        volumePercent: Math.max(20, musicVolume),
+      });
+      const blob = base64WavToBlob(previewWav);
+      const url = URL.createObjectURL(blob);
+
+      if (musicPreviewUrlRef.current) {
+        URL.revokeObjectURL(musicPreviewUrlRef.current);
+      }
+      musicPreviewUrlRef.current = url;
+
+      if (musicPreviewAudioRef.current) {
+        musicPreviewAudioRef.current.src = url;
+        await musicPreviewAudioRef.current.play();
+      }
+    } catch {
+      setIsPreviewingMusic(false);
+      setErrorMessage(
+        uiLang === "ar"
+          ? "تعذر تشغيل معاينة الموسيقى."
+          : "Could not play background music preview."
+      );
+    }
+  };
+
+  const formatApiError = (
+    data: { error?: string; code?: string; retryAfter?: string },
+    status: number,
+    fallback: string
+  ): string => {
+    const isQuota =
+      status === 429 ||
+      data.code === "QUOTA_EXCEEDED" ||
+      /RESOURCE_EXHAUSTED|quota|rate limit/i.test(data.error || "");
+
+    if (isQuota) {
+      const waitNote = data.retryAfter ? ` (${data.retryAfter})` : "";
+      return uiLang === "ar"
+        ? `تم بلوغ الحد اليومي المجاني لمحرك توليد الصوت (10 طلبات يومياً على الخطة المجانية)${waitNote}. يمكنك ربط مفتاح API مدفوع من لوحة Settings > Secrets للحصول على سعة أعلى دون انقطاع.`
+        : `Daily Free Tier speech quota reached (10 requests/day)${waitNote}. Select a billing-enabled API key in Settings > Secrets for higher limits.`;
+    }
+
+    if (
+      status === 403 ||
+      (status === 400 && /API_KEY_INVALID|PERMISSION_DENIED/i.test(data.error || ""))
+    ) {
+      return uiLang === "ar"
+        ? "مفتاح Gemini API غير صالح أو غير مضبوط. يرجى التحقق من المفتاح في لوحة Settings > Secrets."
+        : "Gemini API key is invalid or missing permissions. Please check Settings > Secrets.";
+    }
+
+    return data.error || fallback;
+  };
+
+  const handleTranslate = async () => {
+    const trimmed = sourceDraft.trim();
+    if (!trimmed || isTranslating) return;
+
+    if (trimmed.length > MAX_CHAR_LIMIT) {
+      setErrorMessage(
+        uiLang === "ar"
+          ? `النص يتجاوز الحد الأقصى المسموح به (${MAX_CHAR_LIMIT.toLocaleString()} حرف).`
+          : `Text exceeds the ${MAX_CHAR_LIMIT.toLocaleString()} character limit.`
+      );
+      return;
+    }
+
+    setIsTranslating(true);
+    setErrorMessage(null);
+
+    try {
+      const response = await fetch("/api/translate", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          text: trimmed,
+          targetLanguage: language,
+        }),
+      });
+
+      const data = (await response.json()) as {
+        translatedText?: string;
+        transliteration?: string;
+        detectedSourceLanguage?: string;
+        error?: string;
+        code?: string;
+        retryAfter?: string;
+      };
+
+      if (!response.ok || data.error) {
+        throw new Error(formatApiError(data, response.status, "Translation failed."));
+      }
+
+      if (data.translatedText) {
+        setText(data.translatedText.slice(0, MAX_CHAR_LIMIT));
+      }
+      setTransliteration(data.transliteration || "");
+      setDetectedSource(data.detectedSourceLanguage || "");
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : "Translation request failed.");
+    } finally {
+      setIsTranslating(false);
+    }
+  };
+
+  const handlePreviewVoice = async (targetPersonaId: string) => {
+    if (previewingVoiceId || isGenerating) return;
+
+    const persona =
+      VOICE_PERSONAS.find((v) => v.id === targetPersonaId) ?? activeVoice;
+
+    const cacheKey = `${persona.id}|${language}|${emotionId}|${paceId}|${customStyle.trim()}`;
+    const label =
+      uiLang === "ar"
+        ? persona.arName.split("—")[0].trim()
+        : persona.enName.split("—")[0].trim();
+
+    const memoryCached = previewCacheRef.current.get(cacheKey);
+    if (memoryCached) {
+      setRawVoiceBase64(memoryCached);
+      setFinalAudioBase64(memoryCached);
+      setIsCurrentPreview(true);
+      setPreviewedVoiceLabel(label);
+      setPlayTriggerId((n) => n + 1);
+      setErrorMessage(null);
+      return;
+    }
+
+    setPreviewingVoiceId(persona.id);
+    setErrorMessage(null);
+
+    try {
+      const idbCached = await loadCachedPreview(cacheKey);
+      if (idbCached) {
+        previewCacheRef.current.set(cacheKey, idbCached);
+        setRawVoiceBase64(idbCached);
+        setFinalAudioBase64(idbCached);
+        setIsCurrentPreview(true);
+        setPreviewedVoiceLabel(label);
+        setPlayTriggerId((n) => n + 1);
+        return;
+      }
+
+      const response = await fetch("/api/preview", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          language,
+          voiceName: persona.baseVoice,
+          voicePersonaHint: persona.personaHint,
+          emotion: emotionId,
+          pace: paceId,
+          customStyle,
+        }),
+      });
+
+      const data = (await response.json()) as {
+        audioBase64?: string;
+        error?: string;
+        code?: string;
+        retryAfter?: string;
+      };
+
+      if (!response.ok || data.error || !data.audioBase64) {
+        throw new Error(formatApiError(data, response.status, "Preview generation failed."));
+      }
+
+      previewCacheRef.current.set(cacheKey, data.audioBase64);
+      await saveCachedPreview(cacheKey, data.audioBase64);
+      setRawVoiceBase64(data.audioBase64);
+      setFinalAudioBase64(data.audioBase64);
+      setIsCurrentPreview(true);
+      setPreviewedVoiceLabel(label);
+      setPlayTriggerId((n) => n + 1);
+    } catch (err) {
+      setErrorMessage(
+        err instanceof Error ? err.message : "Failed to preview voice."
+      );
+    } finally {
+      setPreviewingVoiceId(null);
+    }
+  };
+
+  const handleCancelGeneration = () => {
+    abortControllerRef.current?.abort();
+    abortControllerRef.current = null;
+    setIsGenerating(false);
+    setChunkProgress(null);
+  };
+
+  const handleGenerateSpeech = async () => {
+    const trimmed1 = text.trim();
+    const trimmed2 = speaker2Text.trim();
+    if (!trimmed1 || isGenerating) return;
+
+    if (trimmed1.length > MAX_CHAR_LIMIT) {
+      setErrorMessage(
+        uiLang === "ar"
+          ? `النص يتجاوز الحد الأقصى (${MAX_CHAR_LIMIT.toLocaleString()} حرف).`
+          : `Text exceeds the ${MAX_CHAR_LIMIT.toLocaleString()} character limit.`
+      );
+      return;
+    }
+
+    if (mode === "dialogue" && !trimmed2) {
+      setErrorMessage(
+        uiLang === "ar"
+          ? "يرجى إدخال نص المتحدث الثاني في وضع الحوار الثنائي."
+          : "Please enter text for the second speaker in dialogue mode."
+      );
+      return;
+    }
+
+    handleStopMusicPreview();
+
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+
+    setIsGenerating(true);
+    setErrorMessage(null);
+
+    try {
+      let assembledVoiceBase64 = "";
+
+      if (mode === "dialogue") {
+        const clean1 = stripPauseTokens(trimmed1);
+        const clean2 = stripPauseTokens(trimmed2);
+        const chunks1 = splitTextIntoChunks(clean1, CHUNK_SIZE_CHARS);
+        const chunks2 = splitTextIntoChunks(clean2, CHUNK_SIZE_CHARS);
+        const totalSteps = Math.max(chunks1.length, chunks2.length);
+        const segments: AssemblySegment[] = [];
+
+        for (let i = 0; i < totalSteps; i++) {
+          if (controller.signal.aborted) return;
+          setChunkProgress({ current: i + 1, total: totalSteps, merging: false });
+
+          const part1 = chunks1[i] ?? "";
+          const part2 = chunks2[i] ?? "";
+
+          if (part1 && part2) {
+            const response = await fetch("/api/tts", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              signal: controller.signal,
+              body: JSON.stringify({
+                text: part1,
+                language,
+                voiceName: activeVoice.baseVoice,
+                voicePersonaHint: activeVoice.personaHint,
+                emotion: emotionId,
+                pace: paceId,
+                style: customStyle,
+                mode: "dialogue",
+                speaker1Name: "Speaker 1",
+                speaker2Name: "Speaker 2",
+                speaker2VoiceName: activeVoice2.baseVoice,
+                speaker2VoicePersonaHint: activeVoice2.personaHint,
+                speaker2Text: part2,
+              }),
+            });
+
+            const data = (await response.json()) as {
+              audioBase64?: string;
+              error?: string;
+              code?: string;
+              retryAfter?: string;
+            };
+            if (!response.ok || data.error || !data.audioBase64) {
+              throw new Error(formatApiError(data, response.status, "Speech generation failed."));
+            }
+            segments.push({ type: "wav", base64: data.audioBase64 });
+          } else {
+            const singlePart = part1 || part2;
+            const singlePersona = part1 ? activeVoice : activeVoice2;
+            const response = await fetch("/api/tts", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              signal: controller.signal,
+              body: JSON.stringify({
+                text: singlePart,
+                language,
+                voiceName: singlePersona.baseVoice,
+                voicePersonaHint: singlePersona.personaHint,
+                emotion: emotionId,
+                pace: paceId,
+                style: customStyle,
+                mode: "single",
+              }),
+            });
+
+            const data = (await response.json()) as {
+              audioBase64?: string;
+              error?: string;
+              code?: string;
+              retryAfter?: string;
+            };
+            if (!response.ok || data.error || !data.audioBase64) {
+              throw new Error(formatApiError(data, response.status, "Speech generation failed."));
+            }
+            segments.push({ type: "wav", base64: data.audioBase64 });
+          }
+        }
+
+        if (controller.signal.aborted) return;
+        setChunkProgress({ current: totalSteps, total: totalSteps, merging: true });
+        assembledVoiceBase64 = assembleSpeechAndSilenceWav(segments);
+      } else {
+        const parsedSegments = parseScriptWithPauses(trimmed1, CHUNK_SIZE_CHARS);
+        const speechSegments = parsedSegments.filter((s) => s.type === "speech");
+
+        if (speechSegments.length === 0) {
+          throw new Error(
+            uiLang === "ar"
+              ? "يرجى كتابة نص منطوق بجانب وقفات الصمت."
+              : "Please include spoken text alongside pause markers."
+          );
+        }
+
+        const totalSpeech = speechSegments.length;
+        let speechIndex = 0;
+        const assemblySegments: AssemblySegment[] = [];
+
+        for (const seg of parsedSegments) {
+          if (controller.signal.aborted) return;
+
+          if (seg.type === "silence") {
+            assemblySegments.push({ type: "silence", durationSec: seg.durationSec });
+          } else {
+            speechIndex += 1;
+            setChunkProgress({
+              current: speechIndex,
+              total: totalSpeech,
+              merging: false,
+            });
+
+            const response = await fetch("/api/tts", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              signal: controller.signal,
+              body: JSON.stringify({
+                text: seg.text,
+                language,
+                voiceName: activeVoice.baseVoice,
+                voicePersonaHint: activeVoice.personaHint,
+                emotion: emotionId,
+                pace: paceId,
+                style: customStyle,
+                mode: "single",
+              }),
+            });
+
+            const data = (await response.json()) as {
+              audioBase64?: string;
+              error?: string;
+              code?: string;
+              retryAfter?: string;
+            };
+
+            if (!response.ok || data.error || !data.audioBase64) {
+              throw new Error(formatApiError(data, response.status, "Speech generation failed."));
+            }
+            assemblySegments.push({ type: "wav", base64: data.audioBase64 });
+          }
+        }
+
+        if (controller.signal.aborted) return;
+        setChunkProgress({ current: totalSpeech, total: totalSpeech, merging: true });
+        assembledVoiceBase64 = assembleSpeechAndSilenceWav(assemblySegments);
+      }
+
+      if (!assembledVoiceBase64) {
+        throw new Error("No audio generated.");
+      }
+
+      // Mix immediately with background music if enabled so playback & download match
+      let initialMixed = assembledVoiceBase64;
+      if (
+        musicId !== "none" &&
+        musicVolume > 0 &&
+        (musicId !== "custom" || customMusicBuffer)
+      ) {
+        initialMixed = await mixVoiceWithBackgroundMusic({
+          voiceBase64: assembledVoiceBase64,
+          musicId,
+          customMusicBuffer,
+          musicVolumePercent: musicVolume,
+          autoDucking,
+        });
+      }
+
+      setSkipAutoMix(false);
+      setIsCurrentPreview(false);
+      setPreviewedVoiceLabel(null);
+      setRawVoiceBase64(assembledVoiceBase64);
+      setFinalAudioBase64(initialMixed);
+      setPlayTriggerId((n) => n + 1);
+
+      const clip: StoredHistoryClip = {
+        id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        timestamp: Date.now(),
+        createdAt: new Date().toLocaleTimeString(uiLang === "ar" ? "ar-EG" : "en-US", {
+          hour: "2-digit",
+          minute: "2-digit",
+          second: "2-digit",
+        }),
+        language,
+        mode,
+        voicePersonaId,
+        speaker2PersonaId: mode === "dialogue" ? speaker2PersonaId : undefined,
+        emotionId,
+        paceId,
+        musicLabel: activeMusicLabel,
+        text: trimmed1,
+        speaker2Text: mode === "dialogue" ? trimmed2 : undefined,
+        audioBase64: initialMixed,
+      };
+
+      await saveHistoryClip(clip);
+      setHistory((prev) => [clip, ...prev].slice(0, 20));
+    } catch (err) {
+      if (err instanceof DOMException && err.name === "AbortError") {
+        return;
+      }
+      setErrorMessage(
+        err instanceof Error ? err.message : "Failed to synthesize speech."
+      );
+    } finally {
+      abortControllerRef.current = null;
+      setIsGenerating(false);
+      setChunkProgress(null);
+    }
+  };
+
+  const handleLoadSample = (sample: SamplePhrase) => {
+    setLanguage(sample.language);
+    setEmotionId(sample.emotion);
+    setMode(sample.mode);
+    setText(sample.text);
+    if (sample.mode === "dialogue" && sample.speaker2Text) {
+      setSpeaker2Text(sample.speaker2Text);
+    }
+    setTransliteration("");
+    setDetectedSource("");
+    setErrorMessage(null);
+    document.getElementById("studio")?.scrollIntoView({ behavior: "smooth" });
+  };
+
+  const handleCopyText = async (value: string, id: string) => {
+    try {
+      await navigator.clipboard.writeText(value);
+      setCopiedId(id);
+      setTimeout(() => setCopiedId(null), 1600);
+    } catch {
+      // Ignore clipboard failures
+    }
+  };
+
+  const handleDownloadHistoryWav = (item: StoredHistoryClip) => {
+    const blob = base64WavToBlob(item.audioBase64);
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = `voice-${item.language}-${item.id}.wav`;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    URL.revokeObjectURL(url);
+  };
+
+  const handleDeleteHistoryItem = async (id: string) => {
+    await deleteHistoryClip(id);
+    setHistory((prev) => prev.filter((item) => item.id !== id));
+  };
+
+  const handleClearHistory = async () => {
+    await clearAllHistoryClips();
+    setHistory([]);
+  };
+
+  const activeVoiceShortName =
+    uiLang === "ar"
+      ? activeVoice.arName.split("—")[0].trim()
+      : activeVoice.enName.split("—")[0].trim();
+
+  const activeMusicLabel =
+    musicId === "none"
+      ? undefined
+      : musicId === "custom"
+      ? customMusicName || activeMusicPreset.arLabel
+      : uiLang === "ar"
+      ? activeMusicPreset.arLabel
+      : activeMusicPreset.enLabel;
+
+  return (
+    <div className="min-h-screen bg-slate-50 dark:bg-zinc-950 text-slate-900 dark:text-zinc-100 flex flex-col transition-colors duration-150">
+      <audio
+        ref={musicPreviewAudioRef}
+        onEnded={() => setIsPreviewingMusic(false)}
+        className="hidden"
+      />
+
+      {/* Top Bar */}
+      <header className="bg-white/95 dark:bg-zinc-950/95 backdrop-blur-sm border-b border-slate-200 dark:border-zinc-800 sticky top-0 z-20">
+        <div className="max-w-[1200px] mx-auto px-6 h-16 flex items-center justify-between gap-6">
+          <a
+            href="#studio"
+            className="text-lg font-bold tracking-tight text-slate-900 dark:text-zinc-50 whitespace-nowrap shrink-0"
+          >
+            {t.brand}
+          </a>
+
+          <nav className="hidden md:flex items-center gap-6 text-sm font-medium text-slate-600 dark:text-zinc-400">
+            <a
+              href="#studio"
+              className="hover:text-slate-900 dark:hover:text-zinc-100 hover:underline underline-offset-4 transition-colors whitespace-nowrap shrink-0"
+            >
+              {t.navStudio}
+            </a>
+            <a
+              href="#examples"
+              className="hover:text-slate-900 dark:hover:text-zinc-100 hover:underline underline-offset-4 transition-colors whitespace-nowrap shrink-0"
+            >
+              {t.navExamples}
+            </a>
+            <a
+              href="#voices"
+              className="hover:text-slate-900 dark:hover:text-zinc-100 hover:underline underline-offset-4 transition-colors whitespace-nowrap shrink-0"
+            >
+              {t.navVoices}
+            </a>
+            <a
+              href="#history"
+              className="hover:text-slate-900 dark:hover:text-zinc-100 hover:underline underline-offset-4 transition-colors whitespace-nowrap shrink-0"
+            >
+              {t.navHistory}
+            </a>
+          </nav>
+
+          <div className="flex items-center gap-2.5 shrink-0">
+            <button
+              type="button"
+              onClick={() => setTheme((prev) => (prev === "dark" ? "light" : "dark"))}
+              aria-label={theme === "dark" ? t.themeToLight : t.themeToDark}
+              className="inline-flex items-center gap-2 px-3 py-2 text-xs font-medium text-slate-700 dark:text-zinc-200 bg-slate-100 dark:bg-zinc-900 hover:bg-slate-200 dark:hover:bg-zinc-800 border border-slate-200 dark:border-zinc-800 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              {theme === "dark" ? (
+                <Sun className="w-4 h-4 text-amber-400" />
+              ) : (
+                <Moon className="w-4 h-4 text-slate-700" />
+              )}
+              <span>{theme === "dark" ? t.themeToLight : t.themeToDark}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={handleGenerateSpeech}
+              disabled={isGenerating || !text.trim()}
+              className="hidden sm:inline-flex items-center px-4 py-2 text-xs font-semibold text-white bg-teal-700 hover:bg-teal-800 dark:bg-emerald-600 dark:hover:bg-emerald-500 disabled:opacity-50 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              {isGenerating ? t.generatingBtn : t.navCta}
+            </button>
+          </div>
+        </div>
+      </header>
+
+      <main className="flex-1">
+        {/* Hero & Workspace Controls */}
+        <section id="studio" className="max-w-[1200px] mx-auto px-6 pt-10 pb-6">
+          <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-6 pb-6 border-b border-slate-200 dark:border-zinc-800">
+            <div className="max-w-2xl">
+              <h1 className="text-2xl sm:text-3xl font-bold tracking-tight text-slate-900 dark:text-zinc-50 text-balance">
+                {t.heroTitle}
+              </h1>
+              <p className="mt-2 text-sm sm:text-base text-slate-600 dark:text-zinc-400 leading-relaxed">
+                {t.heroSubtitle}
+              </p>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-3 shrink-0">
+              <div className="flex items-center gap-1 p-1 bg-slate-200/70 dark:bg-zinc-900 border border-transparent dark:border-zinc-800 rounded-lg">
+                <button
+                  type="button"
+                  onClick={() => setMode("single")}
+                  className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                    mode === "single"
+                      ? "bg-white dark:bg-zinc-800 text-slate-900 dark:text-zinc-100 shadow-xs"
+                      : "text-slate-600 dark:text-zinc-400 hover:text-slate-900 dark:hover:text-zinc-200"
+                  }`}
+                >
+                  {t.modeSingle}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setMode("dialogue")}
+                  className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                    mode === "dialogue"
+                      ? "bg-white dark:bg-zinc-800 text-slate-900 dark:text-zinc-100 shadow-xs"
+                      : "text-slate-600 dark:text-zinc-400 hover:text-slate-900 dark:hover:text-zinc-200"
+                  }`}
+                >
+                  {t.modeDialogue}
+                </button>
+              </div>
+
+              <div className="flex items-center gap-1 p-1 bg-slate-200/70 dark:bg-zinc-900 border border-transparent dark:border-zinc-800 rounded-lg">
+                <button
+                  type="button"
+                  onClick={() => setUiLang("ar")}
+                  className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                    uiLang === "ar"
+                      ? "bg-white dark:bg-zinc-800 text-slate-900 dark:text-zinc-100 shadow-xs"
+                      : "text-slate-600 dark:text-zinc-400 hover:text-slate-900 dark:hover:text-zinc-200"
+                  }`}
+                >
+                  العربية
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setUiLang("en")}
+                  className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                    uiLang === "en"
+                      ? "bg-white dark:bg-zinc-800 text-slate-900 dark:text-zinc-100 shadow-xs"
+                      : "text-slate-600 dark:text-zinc-400 hover:text-slate-900 dark:hover:text-zinc-200"
+                  }`}
+                >
+                  English
+                </button>
+              </div>
+            </div>
+          </div>
+
+          {/* 2-Column Organized Studio Grid */}
+          <div className="mt-8 grid grid-cols-1 lg:grid-cols-12 gap-6 items-stretch">
+            {/* Left/Start Column: Language Select, Instant Translation, Pause Bar & Script Editor */}
+            <div className="lg:col-span-7 bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 rounded-xl p-6 flex flex-col gap-5">
+              {/* Compact Language Select + Translation Switch */}
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                <div className="flex-1 min-w-0">
+                  <label
+                    htmlFor="studio-language-select"
+                    className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-700 dark:text-zinc-200 mb-1.5"
+                  >
+                    <Globe className="w-3.5 h-3.5 text-teal-700 dark:text-emerald-400" />
+                    <span>{t.languageLabel}</span>
+                  </label>
+                  <select
+                    id="studio-language-select"
+                    value={language}
+                    onChange={(e) => handleLanguageChange(e.target.value as LanguageId)}
+                    className="w-full px-3.5 py-2.5 text-sm font-medium bg-slate-50 dark:bg-zinc-950 border border-slate-200 dark:border-zinc-800 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-700/30 dark:focus:ring-emerald-500/30 focus:border-teal-700 dark:focus:border-emerald-500 text-slate-900 dark:text-zinc-100 cursor-pointer"
+                  >
+                    {STUDIO_LANGUAGES.map((lang) => (
+                      <option key={lang.id} value={lang.id}>
+                        {lang.nativeName} · {uiLang === "ar" ? lang.arName : lang.enName}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div className="sm:pt-5 shrink-0">
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={translationEnabled}
+                    onClick={() => setTranslationEnabled((prev) => !prev)}
+                    className="w-full sm:w-auto inline-flex items-center justify-between gap-3 px-3.5 py-2.5 text-xs font-medium text-slate-700 dark:text-zinc-200 bg-slate-50 dark:bg-zinc-950 hover:bg-slate-100 dark:hover:bg-zinc-800/80 border border-slate-200 dark:border-zinc-800 rounded-lg transition-colors cursor-pointer"
+                  >
+                    <span className="inline-flex items-center gap-1.5">
+                      <Languages className="w-3.5 h-3.5 text-teal-700 dark:text-emerald-400" />
+                      <span>{t.translateToggleLabel}</span>
+                    </span>
+                    <span
+                      className={`w-8 h-4.5 rounded-full p-0.5 transition-colors flex items-center shrink-0 ${
+                        translationEnabled
+                          ? "bg-teal-700 dark:bg-emerald-600 justify-end"
+                          : "bg-slate-300 dark:bg-zinc-700 justify-start"
+                      }`}
+                    >
+                      <span className="w-3.5 h-3.5 rounded-full bg-white shadow-xs" />
+                    </span>
+                  </button>
+                </div>
+              </div>
+
+              {/* Optional Instant Translator */}
+              {translationEnabled && (
+                <div className="pt-4 border-t border-slate-100 dark:border-zinc-800">
+                  <div className="flex flex-col sm:flex-row gap-2">
+                    <input
+                      type="text"
+                      value={sourceDraft}
+                      maxLength={MAX_CHAR_LIMIT}
+                      onChange={(e) => setSourceDraft(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") {
+                          e.preventDefault();
+                          handleTranslate();
+                        }
+                      }}
+                      placeholder={t.translatePlaceholder}
+                      className="flex-1 px-3.5 py-2.5 text-sm bg-slate-50 dark:bg-zinc-950 border border-slate-200 dark:border-zinc-800 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-700/30 dark:focus:ring-emerald-500/30 focus:border-teal-700 dark:focus:border-emerald-500 text-slate-900 dark:text-zinc-100 placeholder:text-slate-400 dark:placeholder:text-zinc-500"
+                    />
+                    <button
+                      type="button"
+                      onClick={handleTranslate}
+                      disabled={isTranslating || !sourceDraft.trim()}
+                      className="inline-flex items-center justify-center gap-2 px-4 py-2.5 text-xs font-semibold text-slate-800 dark:text-zinc-100 bg-slate-100 dark:bg-zinc-800 hover:bg-slate-200 dark:hover:bg-zinc-700 disabled:opacity-50 border border-slate-200 dark:border-zinc-700 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                    >
+                      {isTranslating ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <Languages className="w-3.5 h-3.5" />
+                      )}
+                      <span>{isTranslating ? t.translating : t.translateBtn}</span>
+                    </button>
+                  </div>
+
+                  {(transliteration || detectedSource) && (
+                    <div className="mt-2.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-500 dark:text-zinc-400">
+                      {detectedSource && (
+                        <span>
+                          {t.detectedLabel}:{" "}
+                          <strong className="text-slate-700 dark:text-zinc-200">
+                            {detectedSource}
+                          </strong>
+                        </span>
+                      )}
+                      {detectedSource && transliteration && <span aria-hidden="true">·</span>}
+                      {transliteration && (
+                        <span dir="ltr" className="font-mono text-slate-600 dark:text-zinc-300">
+                          {transliteration}
+                        </span>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* Script Editor + Timed Silence Pause Toolbar */}
+              <div className="flex-1 flex flex-col gap-3.5 pt-4 border-t border-slate-100 dark:border-zinc-800">
+                {/* Quick Dramatic Pause Buttons */}
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-600 dark:text-zinc-400">
+                      <Clock className="w-3.5 h-3.5 text-teal-700 dark:text-emerald-400" />
+                      <span>{t.pausesLabel}</span>
+                    </span>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {PAUSE_PRESETS.map((pauseItem) => (
+                        <button
+                          key={pauseItem.token}
+                          type="button"
+                          onClick={() => handleInsertPause(pauseItem.token)}
+                          className="px-2.5 py-1 text-xs font-medium text-slate-700 dark:text-zinc-200 bg-slate-100 dark:bg-zinc-800 hover:bg-teal-50 dark:hover:bg-emerald-950/70 hover:text-teal-800 dark:hover:text-emerald-300 border border-slate-200 dark:border-zinc-700 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                        >
+                          + {uiLang === "ar" ? pauseItem.arLabel : pauseItem.enLabel}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  {scriptMetrics.pauseCount > 0 && (
+                    <button
+                      type="button"
+                      onClick={handleClearPauses}
+                      className="inline-flex items-center gap-1 px-2 py-1 text-xs font-medium text-slate-500 dark:text-zinc-400 hover:text-red-600 dark:hover:text-red-400 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                    >
+                      <Eraser className="w-3.5 h-3.5" />
+                      <span>{t.clearPausesBtn}</span>
+                    </button>
+                  )}
+                </div>
+
+                <input
+                  ref={scriptFileInputRef}
+                  type="file"
+                  accept=".txt,.md,.srt,text/plain"
+                  onChange={handleImportScriptFile}
+                  className="hidden"
+                />
+
+                <div className="flex flex-col flex-1">
+                  <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
+                    <label
+                      htmlFor="studio-script-input"
+                      className="text-xs font-semibold text-slate-700 dark:text-zinc-200"
+                    >
+                      {mode === "dialogue" ? t.speaker1Label : t.textLabel}
+                    </label>
+                    <div className="flex flex-wrap items-center gap-3 text-xs text-slate-500 dark:text-zinc-400">
+                      <button
+                        type="button"
+                        onClick={() => scriptFileInputRef.current?.click()}
+                        className="inline-flex items-center gap-1 hover:text-slate-900 dark:hover:text-zinc-100 transition-colors cursor-pointer"
+                      >
+                        <FileUp className="w-3.5 h-3.5" />
+                        <span>{t.importFileBtn}</span>
+                      </button>
+                      <span aria-hidden="true">·</span>
+                      <button
+                        type="button"
+                        onClick={() => handleCopyText(text, "main")}
+                        className="inline-flex items-center gap-1 hover:text-slate-900 dark:hover:text-zinc-100 transition-colors cursor-pointer"
+                      >
+                        {copiedId === "main" ? (
+                          <Check className="w-3.5 h-3.5 text-teal-700 dark:text-emerald-400" />
+                        ) : (
+                          <Copy className="w-3.5 h-3.5" />
+                        )}
+                        <span>{copiedId === "main" ? t.copied : t.copyBtn}</span>
+                      </button>
+                      <span aria-hidden="true">·</span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setText("");
+                          setTransliteration("");
+                          setDetectedSource("");
+                          setImportNotice(null);
+                        }}
+                        className="inline-flex items-center gap-1 hover:text-slate-900 dark:hover:text-zinc-100 transition-colors cursor-pointer"
+                      >
+                        <RotateCcw className="w-3.5 h-3.5" />
+                        <span>{t.clearBtn}</span>
+                      </button>
+                    </div>
+                  </div>
+
+                  <textarea
+                    ref={textareaRef}
+                    id="studio-script-input"
+                    dir={activeLanguage.dir}
+                    maxLength={MAX_CHAR_LIMIT}
+                    rows={mode === "dialogue" ? 5 : 10}
+                    value={text}
+                    onFocus={() => {
+                      activeEditorTargetRef.current = "main";
+                    }}
+                    onKeyDown={handleEditorKeyDown}
+                    onChange={(e) => {
+                      setText(e.target.value);
+                      if (importNotice) setImportNotice(null);
+                    }}
+                    className={`w-full flex-1 min-h-[220px] p-4 bg-slate-50 dark:bg-zinc-950 border border-slate-200 dark:border-zinc-800 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-700/30 dark:focus:ring-emerald-500/30 focus:border-teal-700 dark:focus:border-emerald-500 text-slate-900 dark:text-zinc-100 resize-y ${
+                      activeLanguage.useUrduFont
+                        ? "text-lg font-urdu"
+                        : "text-base leading-relaxed"
+                    }`}
+                  />
+
+                  {importNotice && (
+                    <p className="mt-2 text-xs text-amber-700 dark:text-amber-400">
+                      {importNotice}
+                    </p>
+                  )}
+
+                  {/* Clean Unboxed Script Metrics Strip */}
+                  <div className="mt-2.5 flex flex-wrap items-center justify-between gap-x-4 gap-y-1 text-xs text-slate-500 dark:text-zinc-400">
+                    <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
+                      <span className="font-mono tabular-nums">
+                        {scriptMetrics.wordCount.toLocaleString()} {t.wordsUnit}
+                      </span>
+                      <span aria-hidden="true">·</span>
+                      <span>
+                        {t.estDurationLabel}:{" "}
+                        <span className="font-mono tabular-nums text-slate-700 dark:text-zinc-200" dir="ltr">
+                          ~{scriptMetrics.formattedEstDuration}
+                        </span>
+                      </span>
+                      {scriptMetrics.pauseCount > 0 && (
+                        <>
+                          <span aria-hidden="true">·</span>
+                          <span className="font-mono tabular-nums">
+                            {scriptMetrics.pauseCount} {t.pausesSummaryLabel} ({scriptMetrics.pauseTotalSec}
+                            {t.secondsUnit})
+                          </span>
+                        </>
+                      )}
+                      {estimatedSpeechSegments > 1 && (
+                        <>
+                          <span aria-hidden="true">·</span>
+                          <span>
+                            <span className="font-mono tabular-nums font-semibold text-teal-700 dark:text-emerald-400">
+                              {estimatedSpeechSegments}
+                            </span>{" "}
+                            {t.chunksUnit}
+                          </span>
+                        </>
+                      )}
+                    </div>
+
+                    <div className="flex items-center gap-2.5">
+                      <span className="hidden sm:inline text-slate-400 dark:text-zinc-500" dir="ltr">
+                        {t.shortcutHint}
+                      </span>
+                      <span className="hidden sm:inline text-slate-300 dark:text-zinc-700" aria-hidden="true">
+                        ·
+                      </span>
+                      <span className="font-mono tabular-nums" dir="ltr">
+                        {text.length.toLocaleString()} / {MAX_CHAR_LIMIT.toLocaleString()}
+                      </span>
+                    </div>
+                  </div>
+                </div>
+
+                {mode === "dialogue" && (
+                  <div className="flex flex-col pt-2 border-t border-slate-100 dark:border-zinc-800">
+                    <div className="flex items-center justify-between gap-2 mb-2">
+                      <label
+                        htmlFor="studio-speaker2-input"
+                        className="text-xs font-semibold text-slate-700 dark:text-zinc-200"
+                      >
+                        {t.speaker2Label}
+                      </label>
+                      <span
+                        className="font-mono tabular-nums text-xs text-slate-500 dark:text-zinc-400"
+                        dir="ltr"
+                      >
+                        {speaker2Text.length.toLocaleString()} / {MAX_CHAR_LIMIT.toLocaleString()}
+                      </span>
+                    </div>
+                    <textarea
+                      ref={speaker2TextareaRef}
+                      id="studio-speaker2-input"
+                      dir={activeLanguage.dir}
+                      maxLength={MAX_CHAR_LIMIT}
+                      rows={4}
+                      value={speaker2Text}
+                      onFocus={() => {
+                        activeEditorTargetRef.current = "speaker2";
+                      }}
+                      onKeyDown={handleEditorKeyDown}
+                      onChange={(e) => setSpeaker2Text(e.target.value)}
+                      className={`w-full p-4 bg-slate-50 dark:bg-zinc-950 border border-slate-200 dark:border-zinc-800 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-700/30 dark:focus:ring-emerald-500/30 focus:border-teal-700 dark:focus:border-emerald-500 text-slate-900 dark:text-zinc-100 resize-y ${
+                        activeLanguage.useUrduFont
+                          ? "text-lg font-urdu"
+                          : "text-base leading-relaxed"
+                      }`}
+                    />
+                  </div>
+                )}
+              </div>
+            </div>
+
+            {/* Right/End Column: 3-Tab Studio Inspector & Anchored Output Deck */}
+            <div className="lg:col-span-5 bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 rounded-xl p-6 flex flex-col justify-between gap-5">
+              <div className="space-y-5">
+                {/* 3-Tab Segmented Inspector Bar */}
+                <div
+                  role="tablist"
+                  aria-label={t.voiceSectionTitle}
+                  className="grid grid-cols-3 gap-1 p-1 bg-slate-100 dark:bg-zinc-950 border border-slate-200 dark:border-zinc-800 rounded-lg"
+                >
+                  {(
+                    [
+                      { id: "voice", label: t.tabVoice, icon: Mic },
+                      { id: "emotion", label: t.tabEmotion, icon: SlidersHorizontal },
+                      { id: "music", label: t.tabMusic, icon: Music },
+                    ] as const
+                  ).map((tab) => {
+                    const Icon = tab.icon;
+                    const active = inspectorTab === tab.id;
+                    return (
+                      <button
+                        key={tab.id}
+                        type="button"
+                        role="tab"
+                        aria-selected={active}
+                        onClick={() => setInspectorTab(tab.id)}
+                        className={`inline-flex items-center justify-center gap-1.5 px-2.5 py-2 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 truncate cursor-pointer ${
+                          active
+                            ? "bg-white dark:bg-zinc-800 text-slate-900 dark:text-zinc-100 shadow-xs font-semibold"
+                            : "text-slate-600 dark:text-zinc-400 hover:text-slate-900 dark:hover:text-zinc-200"
+                        }`}
+                      >
+                        <Icon className="w-3.5 h-3.5 text-teal-700 dark:text-emerald-400 shrink-0" />
+                        <span className="truncate">{tab.label}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+
+                {/* Tab 1: Voices & Preview */}
+                {inspectorTab === "voice" && (
+                  <div className="space-y-4">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-xs font-semibold text-slate-700 dark:text-zinc-200">
+                        {t.voiceLabel}
+                      </span>
+
+                      <div className="flex items-center gap-1 p-0.5 bg-slate-100 dark:bg-zinc-950 border border-slate-200 dark:border-zinc-800 rounded-lg">
+                        {(
+                          [
+                            { id: "all", label: t.genderAll },
+                            { id: "male", label: t.genderMale },
+                            { id: "female", label: t.genderFemale },
+                          ] as const
+                        ).map((g) => (
+                          <button
+                            key={g.id}
+                            type="button"
+                            onClick={() => handleGenderFilterChange(g.id)}
+                            className={`px-2 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                              genderFilter === g.id
+                                ? "bg-white dark:bg-zinc-800 text-slate-900 dark:text-zinc-100 shadow-xs"
+                                : "text-slate-600 dark:text-zinc-400 hover:text-slate-900 dark:hover:text-zinc-200"
+                            }`}
+                          >
+                            {g.label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    <div className="flex items-stretch gap-2">
+                      <select
+                        id="voice-select-1"
+                        aria-label={t.voiceLabel}
+                        value={voicePersonaId}
+                        onChange={(e) => setVoicePersonaId(e.target.value)}
+                        className="flex-1 min-w-0 px-3.5 py-2.5 text-sm bg-slate-50 dark:bg-zinc-950 border border-slate-200 dark:border-zinc-800 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-700/30 dark:focus:ring-emerald-500/30 focus:border-teal-700 dark:focus:border-emerald-500 text-slate-900 dark:text-zinc-100"
+                      >
+                        {filteredVoices.map((v) => (
+                          <option key={v.id} value={v.id}>
+                            {uiLang === "ar" ? v.arName : v.enName}
+                          </option>
+                        ))}
+                      </select>
+
+                      <button
+                        type="button"
+                        onClick={() => handlePreviewVoice(voicePersonaId)}
+                        disabled={Boolean(previewingVoiceId) || isGenerating}
+                        className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-teal-800 dark:text-emerald-300 bg-teal-50 dark:bg-emerald-950/60 hover:bg-teal-100 dark:hover:bg-emerald-900/60 border border-teal-200 dark:border-emerald-800/70 disabled:opacity-50 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                      >
+                        {previewingVoiceId === voicePersonaId ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <Headphones className="w-3.5 h-3.5" />
+                        )}
+                        <span>
+                          {previewingVoiceId === voicePersonaId
+                            ? t.previewing
+                            : t.previewBtn}
+                        </span>
+                      </button>
+                    </div>
+
+                    <p className="text-xs text-slate-500 dark:text-zinc-400 leading-relaxed">
+                      {uiLang === "ar" ? activeVoice.arDescription : activeVoice.enDescription}
+                      {" · "}
+                      <span className="text-slate-700 dark:text-zinc-300">
+                        {uiLang === "ar" ? activeVoice.arBestFor : activeVoice.enBestFor}
+                      </span>
+                    </p>
+
+                    {mode === "dialogue" && (
+                      <div className="pt-3 border-t border-slate-100 dark:border-zinc-800">
+                        <label
+                          htmlFor="voice-select-2"
+                          className="block text-xs font-semibold text-slate-700 dark:text-zinc-200 mb-1.5"
+                        >
+                          {t.voice2Label}
+                        </label>
+                        <div className="flex items-stretch gap-2">
+                          <select
+                            id="voice-select-2"
+                            value={speaker2PersonaId}
+                            onChange={(e) => setSpeaker2PersonaId(e.target.value)}
+                            className="flex-1 min-w-0 px-3.5 py-2.5 text-sm bg-slate-50 dark:bg-zinc-950 border border-slate-200 dark:border-zinc-800 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-700/30 dark:focus:ring-emerald-500/30 focus:border-teal-700 dark:focus:border-emerald-500 text-slate-900 dark:text-zinc-100"
+                          >
+                            {VOICE_PERSONAS.map((v) => (
+                              <option key={v.id} value={v.id}>
+                                {uiLang === "ar" ? v.arName : v.enName}
+                              </option>
+                            ))}
+                          </select>
+
+                          <button
+                            type="button"
+                            onClick={() => handlePreviewVoice(speaker2PersonaId)}
+                            disabled={Boolean(previewingVoiceId) || isGenerating}
+                            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-slate-700 dark:text-zinc-200 bg-slate-100 dark:bg-zinc-800 hover:bg-slate-200 dark:hover:bg-zinc-700 border border-slate-200 dark:border-zinc-700 disabled:opacity-50 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                          >
+                            {previewingVoiceId === speaker2PersonaId ? (
+                              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                            ) : (
+                              <Headphones className="w-3.5 h-3.5" />
+                            )}
+                            <span>{t.previewBtn}</span>
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {/* Tab 2: Emotion, Pace & Delivery Note */}
+                {inspectorTab === "emotion" && (
+                  <div className="space-y-4">
+                    <div>
+                      <span className="block text-xs font-semibold text-slate-700 dark:text-zinc-200 mb-2">
+                        {t.emotionLabel}
+                      </span>
+                      <div className="flex flex-wrap gap-1.5 p-1 bg-slate-100 dark:bg-zinc-950 border border-slate-200 dark:border-zinc-800 rounded-lg">
+                        {EMOTION_OPTIONS.map((emo) => {
+                          const selected = emo.id === emotionId;
+                          return (
+                            <button
+                              key={emo.id}
+                              type="button"
+                              onClick={() => setEmotionId(emo.id)}
+                              className={`px-2.5 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                                selected
+                                  ? "bg-teal-700 dark:bg-emerald-600 text-white font-semibold"
+                                  : "text-slate-700 dark:text-zinc-300 hover:bg-white dark:hover:bg-zinc-900"
+                              }`}
+                            >
+                              {uiLang === "ar" ? emo.arLabel : emo.enLabel}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+
+                    <div>
+                      <span className="block text-xs font-semibold text-slate-700 dark:text-zinc-200 mb-2">
+                        {t.paceLabel}
+                      </span>
+                      <div className="grid grid-cols-2 sm:grid-cols-4 gap-1 p-1 bg-slate-100 dark:bg-zinc-950 border border-slate-200 dark:border-zinc-800 rounded-lg">
+                        {PACE_OPTIONS.map((p) => {
+                          const selected = p.id === paceId;
+                          return (
+                            <button
+                              key={p.id}
+                              type="button"
+                              onClick={() => setPaceId(p.id)}
+                              className={`px-2 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                                selected
+                                  ? "bg-white dark:bg-zinc-800 text-slate-900 dark:text-zinc-100 shadow-xs font-semibold"
+                                  : "text-slate-600 dark:text-zinc-400 hover:text-slate-900 dark:hover:text-zinc-200"
+                              }`}
+                            >
+                              {uiLang === "ar" ? p.arLabel : p.enLabel}
+                              <span className="ms-1 font-mono text-[11px] opacity-70" dir="ltr">
+                                {p.multiplierLabel}
+                              </span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+
+                    <div>
+                      <input
+                        type="text"
+                        value={customStyle}
+                        onChange={(e) => setCustomStyle(e.target.value)}
+                        placeholder={t.customStylePlaceholder}
+                        className="w-full px-3.5 py-2.5 text-xs bg-slate-50 dark:bg-zinc-950 border border-slate-200 dark:border-zinc-800 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-700/30 dark:focus:ring-emerald-500/30 focus:border-teal-700 dark:focus:border-emerald-500 text-slate-900 dark:text-zinc-100 placeholder:text-slate-400 dark:placeholder:text-zinc-500"
+                      />
+                    </div>
+                  </div>
+                )}
+
+                {/* Tab 3: Background Music, Volume & Auto-Ducking */}
+                {inspectorTab === "music" && (
+                  <div className="space-y-3.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-semibold text-slate-700 dark:text-zinc-200">
+                        {t.musicPresetLabel}
+                      </span>
+
+                      {musicId !== "none" && (
+                        <button
+                          type="button"
+                          onClick={handleToggleMusicPreview}
+                          className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium text-slate-700 dark:text-zinc-200 bg-slate-100 dark:bg-zinc-800 hover:bg-slate-200 dark:hover:bg-zinc-700 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                        >
+                          {isPreviewingMusic ? (
+                            <Square className="w-3 h-3" />
+                          ) : (
+                            <Play className="w-3 h-3" />
+                          )}
+                          <span>
+                            {isPreviewingMusic ? t.musicStopBtn : t.musicPreviewBtn}
+                          </span>
+                        </button>
+                      )}
+                    </div>
+
+                    <div className="grid grid-cols-2 sm:grid-cols-3 gap-1.5 p-1 bg-slate-100 dark:bg-zinc-950 border border-slate-200 dark:border-zinc-800 rounded-lg">
+                      {MUSIC_PRESETS.map((m) => {
+                        const selected = m.id === musicId;
+                        return (
+                          <button
+                            key={m.id}
+                            type="button"
+                            onClick={() => {
+                              handleStopMusicPreview();
+                              setMusicId(m.id);
+                              if (m.id === "custom" && !customMusicBuffer) {
+                                fileInputRef.current?.click();
+                              }
+                            }}
+                            className={`px-2 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 truncate cursor-pointer ${
+                              selected
+                                ? "bg-teal-700 dark:bg-emerald-600 text-white font-semibold"
+                                : "text-slate-700 dark:text-zinc-300 hover:bg-white dark:hover:bg-zinc-900"
+                            }`}
+                          >
+                            {uiLang === "ar" ? m.arLabel : m.enLabel}
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    <input
+                      ref={fileInputRef}
+                      type="file"
+                      accept="audio/*"
+                      onChange={handleMusicFileUpload}
+                      className="hidden"
+                    />
+
+                    {musicId === "custom" && (
+                      <div className="flex flex-wrap items-center justify-between gap-2 p-2.5 bg-slate-50 dark:bg-zinc-950 border border-slate-200 dark:border-zinc-800 rounded-lg text-xs">
+                        <button
+                          type="button"
+                          onClick={() => fileInputRef.current?.click()}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 font-medium text-slate-800 dark:text-zinc-100 bg-white dark:bg-zinc-900 hover:bg-slate-100 dark:hover:bg-zinc-800 border border-slate-200 dark:border-zinc-700 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                        >
+                          <Upload className="w-3.5 h-3.5" />
+                          <span>{t.musicUploadBtn}</span>
+                        </button>
+
+                        {customMusicName && (
+                          <span className="text-slate-600 dark:text-zinc-400 truncate max-w-[180px]">
+                            {t.musicUploadedLabel} {customMusicName}
+                          </span>
+                        )}
+                      </div>
+                    )}
+
+                    {musicId !== "none" && (
+                      <div className="space-y-3 pt-1">
+                        <div className="flex items-center gap-3">
+                          <label
+                            htmlFor="music-volume-slider"
+                            className="text-xs font-medium text-slate-600 dark:text-zinc-400 whitespace-nowrap shrink-0"
+                          >
+                            {t.musicVolumeLabel}
+                          </label>
+                          <input
+                            id="music-volume-slider"
+                            type="range"
+                            min={0}
+                            max={100}
+                            step={1}
+                            value={musicVolume}
+                            onChange={(e) => setMusicVolume(Number(e.target.value))}
+                            className="flex-1 accent-teal-700 dark:accent-emerald-500 cursor-pointer"
+                          />
+                          <span
+                            className="font-mono tabular-nums text-xs font-semibold text-slate-700 dark:text-zinc-200 w-10 text-end"
+                            dir="ltr"
+                          >
+                            {musicVolume}%
+                          </span>
+                        </div>
+
+                        <div className="flex items-start justify-between gap-3 pt-2 border-t border-slate-100 dark:border-zinc-800">
+                          <div>
+                            <p className="text-xs font-medium text-slate-700 dark:text-zinc-200">
+                              {t.autoDuckingLabel}
+                            </p>
+                            <p className="text-[11px] text-slate-500 dark:text-zinc-400 mt-0.5">
+                              {t.autoDuckingHint}
+                            </p>
+                          </div>
+                          <button
+                            type="button"
+                            role="switch"
+                            aria-checked={autoDucking}
+                            aria-label={t.autoDuckingLabel}
+                            onClick={() => setAutoDucking((prev) => !prev)}
+                            className={`w-8 h-4.5 rounded-full p-0.5 transition-colors flex items-center shrink-0 mt-0.5 cursor-pointer ${
+                              autoDucking
+                                ? "bg-teal-700 dark:bg-emerald-600 justify-end"
+                                : "bg-slate-300 dark:bg-zinc-700 justify-start"
+                            }`}
+                          >
+                            <span className="w-3.5 h-3.5 rounded-full bg-white shadow-xs" />
+                          </button>
+                        </div>
+                      </div>
+                    )}
+
+                    {isMixingMusic && (
+                      <p className="text-xs text-teal-700 dark:text-emerald-400 flex items-center gap-1.5">
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        <span>{t.musicMixingLabel}</span>
+                      </p>
+                    )}
+                  </div>
+                )}
+
+                {/* Always-Visible Anchored Action & Output Deck */}
+                <div className="pt-4 border-t border-slate-100 dark:border-zinc-800 space-y-3">
+                  {/* Live Studio Configuration Summary Line */}
+                  <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-slate-500 dark:text-zinc-400">
+                    <span className="font-medium text-slate-800 dark:text-zinc-200">
+                      {activeVoiceShortName}
+                    </span>
+                    <span aria-hidden="true">·</span>
+                    <span>{uiLang === "ar" ? activeEmotion.arLabel : activeEmotion.enLabel}</span>
+                    <span aria-hidden="true">·</span>
+                    <span className="font-mono tabular-nums" dir="ltr">
+                      {activePace.multiplierLabel}
+                    </span>
+                    <span aria-hidden="true">·</span>
+                    <span>
+                      {activeMusicLabel
+                        ? `${activeMusicLabel} (${musicVolume}%)`
+                        : t.summaryMusicNone}
+                    </span>
+                  </div>
+
+                  {errorMessage && (
+                    <div
+                      role="alert"
+                      className="flex items-start gap-2.5 p-3.5 text-xs text-red-800 dark:text-red-300 bg-red-50 dark:bg-red-950/50 border border-red-200 dark:border-red-900/60 rounded-lg"
+                    >
+                      <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-red-600 dark:text-red-400" />
+                      <span className="leading-relaxed">{errorMessage}</span>
+                    </div>
+                  )}
+
+                  {isGenerating && chunkProgress && (
+                    <div className="p-3.5 bg-slate-50 dark:bg-zinc-950 border border-slate-200 dark:border-zinc-800 rounded-lg space-y-2">
+                      <div className="flex items-center justify-between gap-2 text-xs">
+                        <span className="font-medium text-slate-700 dark:text-zinc-200">
+                          {chunkProgress.merging
+                            ? t.mergingLabel
+                            : `${t.progressLabel} ${chunkProgress.current} ${t.ofWord} ${chunkProgress.total}`}
+                        </span>
+                        <span className="font-mono tabular-nums text-teal-700 dark:text-emerald-400 font-semibold">
+                          {Math.round((chunkProgress.current / chunkProgress.total) * 100)}%
+                        </span>
+                      </div>
+                      <div className="w-full h-1.5 bg-slate-200 dark:bg-zinc-800 rounded-full overflow-hidden">
+                        <div
+                          className="h-full bg-teal-700 dark:bg-emerald-500 transition-all duration-200"
+                          style={{
+                            width: `${Math.round(
+                              (chunkProgress.current / chunkProgress.total) * 100
+                            )}%`,
+                          }}
+                        />
+                      </div>
+                    </div>
+                  )}
+
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={handleGenerateSpeech}
+                      disabled={isGenerating || !text.trim()}
+                      className="flex-1 inline-flex items-center justify-center gap-2 px-5 py-3 text-sm font-semibold text-white bg-teal-700 hover:bg-teal-800 dark:bg-emerald-600 dark:hover:bg-emerald-500 disabled:opacity-50 rounded-lg transition-colors cursor-pointer"
+                    >
+                      {isGenerating ? (
+                        <Loader2 className="w-4 h-4 animate-spin" />
+                      ) : (
+                        <Volume2 className="w-4 h-4" />
+                      )}
+                      <span>{isGenerating ? t.generatingBtn : t.generateBtn}</span>
+                    </button>
+
+                    {isGenerating && (
+                      <button
+                        type="button"
+                        onClick={handleCancelGeneration}
+                        className="inline-flex items-center gap-1.5 px-4 py-3 text-xs font-semibold text-slate-700 dark:text-zinc-200 bg-slate-100 dark:bg-zinc-800 hover:bg-slate-200 dark:hover:bg-zinc-700 border border-slate-200 dark:border-zinc-700 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                      >
+                        <X className="w-4 h-4" />
+                        <span>{t.cancelBtn}</span>
+                      </button>
+                    )}
+                  </div>
+                </div>
+              </div>
+
+              <AudioPlayerCard
+                audioBase64={finalAudioBase64}
+                playTriggerId={playTriggerId}
+                languageLabel={activeLanguage.nativeName}
+                voiceLabel={previewedVoiceLabel ?? activeVoiceShortName}
+                emotionLabel={uiLang === "ar" ? activeEmotion.arLabel : activeEmotion.enLabel}
+                musicLabel={isCurrentPreview ? undefined : activeMusicLabel}
+                uiLang={uiLang}
+                isPreview={isCurrentPreview}
+                fileNamePrefix={`voice-${language}`}
+              />
+            </div>
+          </div>
+        </section>
+
+        {/* Global Sample Scripts */}
+        <section
+          id="examples"
+          className="max-w-[1200px] mx-auto px-6 py-10 border-t border-slate-200 dark:border-zinc-800"
+        >
+          <div className="mb-6">
+            <h2 className="text-lg font-bold text-slate-900 dark:text-zinc-100">
+              {t.examplesTitle}
+            </h2>
+            <p className="mt-1 text-sm text-slate-600 dark:text-zinc-400">
+              {t.examplesSubtitle}
+            </p>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+            {SAMPLE_PHRASES.map((sample) => {
+              const langMeta = STUDIO_LANGUAGES.find((l) => l.id === sample.language);
+              const emoMeta = EMOTION_OPTIONS.find((e) => e.id === sample.emotion);
+              return (
+                <div
+                  key={sample.id}
+                  className="bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 rounded-xl p-5 flex flex-col justify-between gap-4 hover:border-slate-300 dark:hover:border-zinc-700 transition-colors"
+                >
+                  <div>
+                    <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500 dark:text-zinc-400 mb-2">
+                      <span>{langMeta?.nativeName}</span>
+                      <span aria-hidden="true">·</span>
+                      <span>{uiLang === "ar" ? emoMeta?.arLabel : emoMeta?.enLabel}</span>
+                    </div>
+                    <h3 className="text-sm font-semibold text-slate-900 dark:text-zinc-100">
+                      {uiLang === "ar" ? sample.arTitle : sample.enTitle}
+                    </h3>
+                    <p
+                      dir={langMeta?.dir ?? "rtl"}
+                      className={`mt-3 text-slate-800 dark:text-zinc-200 ${
+                        langMeta?.useUrduFont
+                          ? "text-base font-urdu leading-loose"
+                          : "text-sm leading-relaxed"
+                      }`}
+                    >
+                      {sample.text}
+                    </p>
+                    <p className="mt-2 text-xs text-slate-500 dark:text-zinc-400 leading-relaxed">
+                      {uiLang === "ar" ? sample.arTranslation : sample.enTranslation}
+                    </p>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() => handleLoadSample(sample)}
+                    className="self-start px-3 py-1.5 text-xs font-medium text-teal-800 dark:text-emerald-300 bg-teal-50 dark:bg-emerald-950/60 hover:bg-teal-100 dark:hover:bg-emerald-900/60 border border-teal-200/70 dark:border-emerald-800/60 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    {t.useExample}
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+        </section>
+
+        {/* Voice Catalog */}
+        <section
+          id="voices"
+          className="max-w-[1200px] mx-auto px-6 py-10 border-t border-slate-200 dark:border-zinc-800"
+        >
+          <div className="mb-6">
+            <h2 className="text-lg font-bold text-slate-900 dark:text-zinc-100">
+              {t.voicesShowcaseTitle}
+            </h2>
+            <p className="mt-1 text-sm text-slate-600 dark:text-zinc-400">
+              {t.voicesShowcaseSubtitle}
+            </p>
+          </div>
+
+          <div className="bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 rounded-xl divide-y divide-slate-200 dark:divide-zinc-800">
+            {VOICE_PERSONAS.map((v) => {
+              const isSelected = voicePersonaId === v.id;
+              const isPreviewingThis = previewingVoiceId === v.id;
+              return (
+                <div
+                  key={v.id}
+                  className="px-5 py-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4 hover:bg-slate-50/80 dark:hover:bg-zinc-800/40 transition-colors"
+                >
+                  <div className="min-w-0 space-y-1">
+                    <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500 dark:text-zinc-400">
+                      <span className="text-sm font-semibold text-slate-900 dark:text-zinc-100">
+                        {uiLang === "ar" ? v.arName : v.enName}
+                      </span>
+                      <span aria-hidden="true">·</span>
+                      <span>
+                        {v.gender === "male"
+                          ? uiLang === "ar"
+                            ? "رجل"
+                            : "Male"
+                          : uiLang === "ar"
+                          ? "امرأة"
+                          : "Female"}
+                      </span>
+                      <span aria-hidden="true">·</span>
+                      <span>{uiLang === "ar" ? v.arBestFor : v.enBestFor}</span>
+                    </div>
+                    <p className="text-xs text-slate-600 dark:text-zinc-400">
+                      {uiLang === "ar" ? v.arDescription : v.enDescription}
+                    </p>
+                  </div>
+
+                  <div className="flex items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => handlePreviewVoice(v.id)}
+                      disabled={Boolean(previewingVoiceId) || isGenerating}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-teal-800 dark:text-emerald-300 bg-teal-50 dark:bg-emerald-950/60 hover:bg-teal-100 dark:hover:bg-emerald-900/60 border border-teal-200 dark:border-emerald-800/70 disabled:opacity-50 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                    >
+                      {isPreviewingThis ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <Headphones className="w-3.5 h-3.5" />
+                      )}
+                      <span>{isPreviewingThis ? t.previewing : t.previewBtn}</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setVoicePersonaId(v.id);
+                        setGenderFilter("all");
+                        document.getElementById("studio")?.scrollIntoView({ behavior: "smooth" });
+                      }}
+                      className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                        isSelected
+                          ? "bg-teal-700 dark:bg-emerald-600 text-white"
+                          : "bg-slate-100 dark:bg-zinc-800 text-slate-700 dark:text-zinc-200 hover:bg-slate-200 dark:hover:bg-zinc-700"
+                      }`}
+                    >
+                      {isSelected ? t.selectedVoice : t.selectVoice}
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </section>
+
+        {/* Persistent Browser History */}
+        <section
+          id="history"
+          className="max-w-[1200px] mx-auto px-6 py-10 border-t border-slate-200 dark:border-zinc-800"
+        >
+          <div className="flex flex-wrap items-end justify-between gap-4 mb-6">
+            <div>
+              <h2 className="text-lg font-bold text-slate-900 dark:text-zinc-100">
+                {t.historyTitle}
+              </h2>
+              <p className="mt-1 text-sm text-slate-600 dark:text-zinc-400">
+                {t.historySubtitle}
+              </p>
+            </div>
+
+            {history.length > 0 && (
+              <button
+                type="button"
+                onClick={handleClearHistory}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-red-700 dark:text-red-300 bg-red-50 dark:bg-red-950/40 hover:bg-red-100 dark:hover:bg-red-950/70 border border-red-200 dark:border-red-900/60 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                <span>{t.clearHistory}</span>
+              </button>
+            )}
+          </div>
+
+          {history.length === 0 ? (
+            <div className="bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 rounded-xl p-8 text-center text-sm text-slate-500 dark:text-zinc-400">
+              {t.historyEmpty}
+            </div>
+          ) : (
+            <div className="bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 rounded-xl overflow-hidden divide-y divide-slate-200 dark:divide-zinc-800">
+              {history.map((item) => {
+                const langMeta = STUDIO_LANGUAGES.find((l) => l.id === item.language);
+                const personaMeta = VOICE_PERSONAS.find((v) => v.id === item.voicePersonaId);
+                const emoMeta = EMOTION_OPTIONS.find((e) => e.id === item.emotionId);
+
+                return (
+                  <div
+                    key={item.id}
+                    className="px-5 py-3.5 flex flex-col md:flex-row md:items-center justify-between gap-4 hover:bg-slate-50/70 dark:hover:bg-zinc-800/40 transition-colors"
+                  >
+                    <div className="min-w-0 flex-1">
+                      <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500 dark:text-zinc-400 mb-1">
+                        <span className="font-mono tabular-nums">{item.createdAt}</span>
+                        <span aria-hidden="true">·</span>
+                        <span>{langMeta?.nativeName ?? item.language}</span>
+                        <span aria-hidden="true">·</span>
+                        <span>
+                          {personaMeta
+                            ? (uiLang === "ar" ? personaMeta.arName : personaMeta.enName)
+                                .split("—")[0]
+                                .trim()
+                            : item.voicePersonaId}
+                        </span>
+                        <span aria-hidden="true">·</span>
+                        <span>{uiLang === "ar" ? emoMeta?.arLabel : emoMeta?.enLabel}</span>
+                        {item.musicLabel && (
+                          <>
+                            <span aria-hidden="true">·</span>
+                            <span>{item.musicLabel}</span>
+                          </>
+                        )}
+                      </div>
+                      <p
+                        dir={langMeta?.dir ?? "rtl"}
+                        className={`text-slate-900 dark:text-zinc-100 truncate ${
+                          langMeta?.useUrduFont ? "text-sm font-urdu" : "text-sm"
+                        }`}
+                      >
+                        {item.text}
+                      </p>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSkipAutoMix(true);
+                          setIsCurrentPreview(false);
+                          setPreviewedVoiceLabel(null);
+                          setRawVoiceBase64(item.audioBase64);
+                          setFinalAudioBase64(item.audioBase64);
+                          setPlayTriggerId((n) => n + 1);
+                          document
+                            .getElementById("studio")
+                            ?.scrollIntoView({ behavior: "smooth" });
+                        }}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 dark:bg-emerald-600 dark:hover:bg-emerald-500 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                      >
+                        <Play className="w-3.5 h-3.5" />
+                        <span>{t.replay}</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setLanguage((langMeta?.id ?? "arabic") as LanguageId);
+                          setMode(item.mode);
+                          setText(item.text);
+                          if (item.speaker2Text) setSpeaker2Text(item.speaker2Text);
+                          if (personaMeta) setVoicePersonaId(personaMeta.id);
+                          if (item.speaker2PersonaId) {
+                            setSpeaker2PersonaId(item.speaker2PersonaId);
+                          }
+                          if (emoMeta) setEmotionId(emoMeta.id);
+                          document
+                            .getElementById("studio")
+                            ?.scrollIntoView({ behavior: "smooth" });
+                        }}
+                        className="px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-zinc-200 bg-slate-100 dark:bg-zinc-800 hover:bg-slate-200 dark:hover:bg-zinc-700 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                      >
+                        {t.loadToEditor}
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => handleDownloadHistoryWav(item)}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-zinc-200 bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-700 hover:bg-slate-50 dark:hover:bg-zinc-800 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                      >
+                        <Download className="w-3.5 h-3.5" />
+                        <span>WAV</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => handleDeleteHistoryItem(item.id)}
+                        aria-label={t.deleteItem}
+                        className="p-1.5 text-slate-400 hover:text-red-600 dark:text-zinc-500 dark:hover:text-red-400 rounded-md transition-colors cursor-pointer"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </section>
+      </main>
+
+      <footer className="bg-white dark:bg-zinc-950 border-t border-slate-200 dark:border-zinc-800 py-5">
+        <div className="max-w-[1200px] mx-auto px-6 text-xs text-slate-500 dark:text-zinc-400 flex flex-wrap items-center justify-between gap-4">
+          <span>{t.footerNote}</span>
+          <span>
+            Arabic · Turkish · English · French · Spanish · Urdu · German · Italian · Portuguese · Russian · Japanese · Korean
+          </span>
+        </div>
+      </footer>
+    </div>
+  );
+}

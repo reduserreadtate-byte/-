@@ -1,0 +1,6 @@
+{
+  "name": "صوت باكستان — استوديو تحويل النص إلى كلام",
+  "description": "تحويل النصوص إلى كلام باللغة الأردية الباكستانية واللغات الإقليمية مع دعم الترجمة الفورية من العربية والإنجليزية.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
