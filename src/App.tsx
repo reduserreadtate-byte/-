@@ -74,6 +74,12 @@ import {
   stripPauseTokens,
   type AssemblySegment,
 } from "./utils/wavUtils";
+import {
+  GeminiClientError,
+  previewVoiceClient,
+  synthesizeSpeechClient,
+  translateTextClient,
+} from "./services/geminiService";
 
 export default function App() {
   const initialSettings = useMemo(() => loadSettings(), []);
@@ -595,33 +601,43 @@ export default function App() {
     }
   };
 
-  const formatApiError = (
-    data: { error?: string; code?: string; retryAfter?: string },
-    status: number,
-    fallback: string
-  ): string => {
-    const isQuota =
-      status === 429 ||
-      data.code === "QUOTA_EXCEEDED" ||
-      /RESOURCE_EXHAUSTED|quota|rate limit/i.test(data.error || "");
+  const formatApiError = (err: unknown, fallback: string): string => {
+    if (err instanceof GeminiClientError) {
+      if (err.code === "MISSING_API_KEY") {
+        return uiLang === "ar"
+          ? "مفتاح VITE_GEMINI_API_KEY غير مضبوط في متغيرات البيئة (مثل إعدادات Vercel أو ملف .env)."
+          : "VITE_GEMINI_API_KEY is not configured in environment variables (such as Vercel Environment Variables or .env).";
+      }
 
-    if (isQuota) {
-      const waitNote = data.retryAfter ? ` (${data.retryAfter})` : "";
-      return uiLang === "ar"
-        ? `تم بلوغ الحد اليومي المجاني لمحرك توليد الصوت (10 طلبات يومياً على الخطة المجانية)${waitNote}. يمكنك ربط مفتاح API مدفوع من لوحة Settings > Secrets للحصول على سعة أعلى دون انقطاع.`
-        : `Daily Free Tier speech quota reached (10 requests/day)${waitNote}. Select a billing-enabled API key in Settings > Secrets for higher limits.`;
+      const isQuota =
+        err.status === 429 ||
+        err.code === "QUOTA_EXCEEDED" ||
+        /RESOURCE_EXHAUSTED|quota|rate limit/i.test(err.message);
+
+      if (isQuota) {
+        const waitNote = err.retryAfter ? ` (${err.retryAfter})` : "";
+        return uiLang === "ar"
+          ? `تم بلوغ الحد اليومي المجاني لمحرك توليد الصوت (10 طلبات يومياً على الخطة المجانية)${waitNote}. يرجى استخدام مفتاح API مدفوع في متغير VITE_GEMINI_API_KEY للحصول على سعة أعلى دون انقطاع.`
+          : `Daily Free Tier speech quota reached (10 requests/day)${waitNote}. Use a billing-enabled key in VITE_GEMINI_API_KEY for higher limits.`;
+      }
+
+      if (
+        err.status === 403 ||
+        (err.status === 400 &&
+          /API_KEY_INVALID|PERMISSION_DENIED|API key not valid/i.test(err.message))
+      ) {
+        return uiLang === "ar"
+          ? "مفتاح Gemini API (VITE_GEMINI_API_KEY) غير صالح أو يفتقر للصلاحيات المطلوبة."
+          : "Gemini API key (VITE_GEMINI_API_KEY) is invalid or missing permissions.";
+      }
+
+      return err.message || fallback;
     }
 
-    if (
-      status === 403 ||
-      (status === 400 && /API_KEY_INVALID|PERMISSION_DENIED/i.test(data.error || ""))
-    ) {
-      return uiLang === "ar"
-        ? "مفتاح Gemini API غير صالح أو غير مضبوط. يرجى التحقق من المفتاح في لوحة Settings > Secrets."
-        : "Gemini API key is invalid or missing permissions. Please check Settings > Secrets.";
+    if (err instanceof Error) {
+      return err.message || fallback;
     }
-
-    return data.error || fallback;
+    return fallback;
   };
 
   const handleTranslate = async () => {
@@ -641,27 +657,10 @@ export default function App() {
     setErrorMessage(null);
 
     try {
-      const response = await fetch("/api/translate", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          text: trimmed,
-          targetLanguage: language,
-        }),
+      const data = await translateTextClient({
+        text: trimmed,
+        targetLanguage: language,
       });
-
-      const data = (await response.json()) as {
-        translatedText?: string;
-        transliteration?: string;
-        detectedSourceLanguage?: string;
-        error?: string;
-        code?: string;
-        retryAfter?: string;
-      };
-
-      if (!response.ok || data.error) {
-        throw new Error(formatApiError(data, response.status, "Translation failed."));
-      }
 
       if (data.translatedText) {
         setText(data.translatedText.slice(0, MAX_CHAR_LIMIT));
@@ -669,7 +668,7 @@ export default function App() {
       setTransliteration(data.transliteration || "");
       setDetectedSource(data.detectedSourceLanguage || "");
     } catch (err) {
-      setErrorMessage(err instanceof Error ? err.message : "Translation request failed.");
+      setErrorMessage(formatApiError(err, "Translation request failed."));
     } finally {
       setIsTranslating(false);
     }
@@ -713,29 +712,14 @@ export default function App() {
         return;
       }
 
-      const response = await fetch("/api/preview", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          language,
-          voiceName: persona.baseVoice,
-          voicePersonaHint: persona.personaHint,
-          emotion: emotionId,
-          pace: paceId,
-          customStyle,
-        }),
+      const data = await previewVoiceClient({
+        language,
+        voiceName: persona.baseVoice,
+        voicePersonaHint: persona.personaHint,
+        emotion: emotionId,
+        pace: paceId,
+        customStyle,
       });
-
-      const data = (await response.json()) as {
-        audioBase64?: string;
-        error?: string;
-        code?: string;
-        retryAfter?: string;
-      };
-
-      if (!response.ok || data.error || !data.audioBase64) {
-        throw new Error(formatApiError(data, response.status, "Preview generation failed."));
-      }
 
       previewCacheRef.current.set(cacheKey, data.audioBase64);
       await saveCachedPreview(cacheKey, data.audioBase64);
@@ -745,9 +729,7 @@ export default function App() {
       setPreviewedVoiceLabel(label);
       setPlayTriggerId((n) => n + 1);
     } catch (err) {
-      setErrorMessage(
-        err instanceof Error ? err.message : "Failed to preview voice."
-      );
+      setErrorMessage(formatApiError(err, "Failed to preview voice."));
     } finally {
       setPreviewingVoiceId(null);
     }
@@ -810,65 +792,37 @@ export default function App() {
           const part2 = chunks2[i] ?? "";
 
           if (part1 && part2) {
-            const response = await fetch("/api/tts", {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
+            const data = await synthesizeSpeechClient({
+              text: part1,
+              language,
+              voiceName: activeVoice.baseVoice,
+              voicePersonaHint: activeVoice.personaHint,
+              emotion: emotionId,
+              pace: paceId,
+              style: customStyle,
+              mode: "dialogue",
+              speaker1Name: "Speaker 1",
+              speaker2Name: "Speaker 2",
+              speaker2VoiceName: activeVoice2.baseVoice,
+              speaker2VoicePersonaHint: activeVoice2.personaHint,
+              speaker2Text: part2,
               signal: controller.signal,
-              body: JSON.stringify({
-                text: part1,
-                language,
-                voiceName: activeVoice.baseVoice,
-                voicePersonaHint: activeVoice.personaHint,
-                emotion: emotionId,
-                pace: paceId,
-                style: customStyle,
-                mode: "dialogue",
-                speaker1Name: "Speaker 1",
-                speaker2Name: "Speaker 2",
-                speaker2VoiceName: activeVoice2.baseVoice,
-                speaker2VoicePersonaHint: activeVoice2.personaHint,
-                speaker2Text: part2,
-              }),
             });
-
-            const data = (await response.json()) as {
-              audioBase64?: string;
-              error?: string;
-              code?: string;
-              retryAfter?: string;
-            };
-            if (!response.ok || data.error || !data.audioBase64) {
-              throw new Error(formatApiError(data, response.status, "Speech generation failed."));
-            }
             segments.push({ type: "wav", base64: data.audioBase64 });
           } else {
             const singlePart = part1 || part2;
             const singlePersona = part1 ? activeVoice : activeVoice2;
-            const response = await fetch("/api/tts", {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
+            const data = await synthesizeSpeechClient({
+              text: singlePart,
+              language,
+              voiceName: singlePersona.baseVoice,
+              voicePersonaHint: singlePersona.personaHint,
+              emotion: emotionId,
+              pace: paceId,
+              style: customStyle,
+              mode: "single",
               signal: controller.signal,
-              body: JSON.stringify({
-                text: singlePart,
-                language,
-                voiceName: singlePersona.baseVoice,
-                voicePersonaHint: singlePersona.personaHint,
-                emotion: emotionId,
-                pace: paceId,
-                style: customStyle,
-                mode: "single",
-              }),
             });
-
-            const data = (await response.json()) as {
-              audioBase64?: string;
-              error?: string;
-              code?: string;
-              retryAfter?: string;
-            };
-            if (!response.ok || data.error || !data.audioBase64) {
-              throw new Error(formatApiError(data, response.status, "Speech generation failed."));
-            }
             segments.push({ type: "wav", base64: data.audioBase64 });
           }
         }
@@ -905,32 +859,17 @@ export default function App() {
               merging: false,
             });
 
-            const response = await fetch("/api/tts", {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
+            const data = await synthesizeSpeechClient({
+              text: seg.text,
+              language,
+              voiceName: activeVoice.baseVoice,
+              voicePersonaHint: activeVoice.personaHint,
+              emotion: emotionId,
+              pace: paceId,
+              style: customStyle,
+              mode: "single",
               signal: controller.signal,
-              body: JSON.stringify({
-                text: seg.text,
-                language,
-                voiceName: activeVoice.baseVoice,
-                voicePersonaHint: activeVoice.personaHint,
-                emotion: emotionId,
-                pace: paceId,
-                style: customStyle,
-                mode: "single",
-              }),
             });
-
-            const data = (await response.json()) as {
-              audioBase64?: string;
-              error?: string;
-              code?: string;
-              retryAfter?: string;
-            };
-
-            if (!response.ok || data.error || !data.audioBase64) {
-              throw new Error(formatApiError(data, response.status, "Speech generation failed."));
-            }
             assemblySegments.push({ type: "wav", base64: data.audioBase64 });
           }
         }
@@ -993,9 +932,7 @@ export default function App() {
       if (err instanceof DOMException && err.name === "AbortError") {
         return;
       }
-      setErrorMessage(
-        err instanceof Error ? err.message : "Failed to synthesize speech."
-      );
+      setErrorMessage(formatApiError(err, "Failed to synthesize speech."));
     } finally {
       abortControllerRef.current = null;
       setIsGenerating(false);

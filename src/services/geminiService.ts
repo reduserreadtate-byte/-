@@ -1,38 +1,30 @@
-import "dotenv/config";
-import express from "express";
-import fs from "fs";
-import path from "path";
-import { fileURLToPath } from "url";
 import { GoogleGenAI, ThinkingLevel, Type } from "@google/genai";
+import type { EmotionId, LanguageId, PaceId } from "../data/studioPresets";
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
-
-const PORT = Number(process.env.PORT) || 3000;
 const MAX_TOTAL_TRANSLATE_CHARS = 25000;
 const MAX_TTS_CHUNK_CHARS = 4000;
 
-const ai = new GoogleGenAI({
-  apiKey: process.env.GEMINI_API_KEY,
-  httpOptions: {
-    headers: {
-      "User-Agent": "aistudio-build",
-    },
-  },
-});
+export class GeminiClientError extends Error {
+  status: number;
+  code: "MISSING_API_KEY" | "QUOTA_EXCEEDED" | "API_ERROR";
+  retryAfter?: string;
 
-const ttsAi = new GoogleGenAI({
-  apiKey: process.env.GEMINI_API_KEY,
-  apiVersion: "v1beta",
-  httpOptions: {
-    headers: {
-      "User-Agent": "aistudio-build",
-    },
-  },
-});
+  constructor(params: {
+    message: string;
+    status: number;
+    code: "MISSING_API_KEY" | "QUOTA_EXCEEDED" | "API_ERROR";
+    retryAfter?: string;
+  }) {
+    super(params.message);
+    this.name = "GeminiClientError";
+    this.status = params.status;
+    this.code = params.code;
+    this.retryAfter = params.retryAfter;
+  }
+}
 
 const LANGUAGE_GUIDANCE: Record<
-  string,
+  LanguageId,
   { label: string; styleHint: string; needsTransliteration: boolean; previewText: string }
 > = {
   arabic: {
@@ -47,63 +39,72 @@ const LANGUAGE_GUIDANCE: Record<
     styleHint:
       "Native Istanbul Turkish speaker, crystal-clear Turkish vowels, harmony, and natural intonation",
     needsTransliteration: false,
-    previewText: "Merhaba! Bu, seçtiğiniz ses tonu ve duyguyla hazırlanmış kısa bir Türkçe ses örneğidir.",
+    previewText:
+      "Merhaba! Bu, seçtiğiniz ses tonu ve duyguyla hazırlanmış kısa bir Türkçe ses örneğidir.",
   },
   english: {
     label: "English",
     styleHint:
       "Native articulate English speaker with clean broadcast diction and natural phrasing",
     needsTransliteration: false,
-    previewText: "Hello! This is a brief voice preview showcasing your selected tone and pacing.",
+    previewText:
+      "Hello! This is a brief voice preview showcasing your selected tone and pacing.",
   },
   french: {
     label: "French (Français)",
     styleHint:
       "Native French speaker with natural liaison, smooth rhythm, and clear articulation",
     needsTransliteration: false,
-    previewText: "Bonjour ! Voici un court aperçu vocal en français avec le ton que vous avez choisi.",
+    previewText:
+      "Bonjour ! Voici un court aperçu vocal en français avec le ton que vous avez choisi.",
   },
   spanish: {
     label: "Spanish (Español)",
     styleHint:
       "Native expressive Spanish speaker with clear syllable timing and warm articulation",
     needsTransliteration: false,
-    previewText: "¡Hola! Esta es una breve muestra de voz en español con el tono que seleccionaste.",
+    previewText:
+      "¡Hola! Esta es una breve muestra de voz en español con el tono que seleccionaste.",
   },
   urdu: {
     label: "Urdu (اردو)",
     styleHint:
       "Native Urdu speaker with authentic pronunciation, balanced diction, and natural cadence",
     needsTransliteration: true,
-    previewText: "السلام علیکم! یہ آپ کے منتخب کردہ لہجے اور انداز میں اردو آواز کا ایک مختصر نمونہ ہے۔",
+    previewText:
+      "السلام علیکم! یہ آپ کے منتخب کردہ لہجے اور انداز میں اردو آواز کا ایک مختصر نمونہ ہے۔",
   },
   german: {
     label: "German (Deutsch)",
     styleHint:
       "Native Standard German speaker with crisp consonants, natural rhythm, and clear articulation",
     needsTransliteration: false,
-    previewText: "Hallo! Dies ist eine kurze Stimmprobe auf Deutsch im gewählten Tonfall.",
+    previewText:
+      "Hallo! Dies ist eine kurze Stimmprobe auf Deutsch im gewählten Tonfall.",
   },
   italian: {
     label: "Italian (Italiano)",
     styleHint:
       "Native expressive Italian speaker with warm melodic cadence and clear vowel articulation",
     needsTransliteration: false,
-    previewText: "Ciao! Questa è una breve anteprima vocale in italiano con il tono scelto.",
+    previewText:
+      "Ciao! Questa è una breve anteprima vocale in italiano con il tono scelto.",
   },
   portuguese: {
     label: "Portuguese (Português)",
     styleHint:
       "Native Portuguese speaker with smooth rhythmic phrasing and warm natural intonation",
     needsTransliteration: false,
-    previewText: "Olá! Esta é uma breve amostra de voz em português com o tom escolhido.",
+    previewText:
+      "Olá! Esta é uma breve amostra de voz em português com o tom escolhido.",
   },
   russian: {
     label: "Russian (Русский)",
     styleHint:
       "Native Russian speaker with clear articulation, natural stress patterns, and expressive tone",
     needsTransliteration: false,
-    previewText: "Здравствуйте! Это короткий образец голоса на русском языке в выбранной тональности.",
+    previewText:
+      "Здравствуйте! Это короткий образец голоса на русском языке в выбранной тональности.",
   },
   japanese: {
     label: "Japanese (日本語)",
@@ -117,11 +118,12 @@ const LANGUAGE_GUIDANCE: Record<
     styleHint:
       "Native Standard Korean speaker with clear articulation and natural sentence intonation",
     needsTransliteration: false,
-    previewText: "안녕하세요! 선택하신 목소리와 분위기로 들려드리는 한국어 음성 미리듣기입니다.",
+    previewText:
+      "안녕하세요! 선택하신 목소리와 분위기로 들려드리는 한국어 음성 미리듣기입니다.",
   },
 };
 
-const EMOTION_HINTS: Record<string, string> = {
+const EMOTION_HINTS: Record<EmotionId, string> = {
   touching:
     "Deeply moving, emotional, heartfelt documentary delivery with warm resonance and meaningful pauses",
   sad: "Melancholic, sorrowful, subdued and poignant tone conveying quiet grief and reflection",
@@ -134,7 +136,7 @@ const EMOTION_HINTS: Record<string, string> = {
   poetry: "Expressive, rhythmic literary and poetic recitation with graceful pauses",
 };
 
-const PACE_HINTS: Record<string, string> = {
+const PACE_HINTS: Record<PaceId, string> = {
   very_slow: "Speak very slowly and deliberately, giving weight to every phrase",
   slow: "Speak at a relaxed, measured, slightly slower documentary pace",
   normal: "Speak at a natural, balanced pace",
@@ -142,6 +144,32 @@ const PACE_HINTS: Record<string, string> = {
 };
 
 const ALLOWED_VOICES = new Set(["Kore", "Puck", "Charon", "Fenrir", "Zephyr"]);
+
+let cachedKey = "";
+let cachedAi: GoogleGenAI | null = null;
+let cachedTtsAi: GoogleGenAI | null = null;
+
+function getClients(): { ai: GoogleGenAI; ttsAi: GoogleGenAI } {
+  const apiKey = (import.meta.env.VITE_GEMINI_API_KEY ?? "").trim();
+  if (!apiKey) {
+    throw new GeminiClientError({
+      message: "VITE_GEMINI_API_KEY is not configured in environment variables.",
+      status: 400,
+      code: "MISSING_API_KEY",
+    });
+  }
+
+  if (apiKey !== cachedKey || !cachedAi || !cachedTtsAi) {
+    cachedKey = apiKey;
+    cachedAi = new GoogleGenAI({ apiKey });
+    cachedTtsAi = new GoogleGenAI({
+      apiKey,
+      apiVersion: "v1beta",
+    });
+  }
+
+  return { ai: cachedAi, ttsAi: cachedTtsAi };
+}
 
 interface ParsedApiError {
   status: number;
@@ -153,7 +181,7 @@ interface ParsedApiError {
 
 function extractErrorDetails(err: unknown): ParsedApiError {
   let status = 500;
-  let rawMessage = "Unexpected server error";
+  let rawMessage = "Unexpected API error";
   let statusText = "";
 
   if (err && typeof err === "object") {
@@ -206,12 +234,38 @@ function extractErrorDetails(err: unknown): ParsedApiError {
   };
 }
 
-async function withRetry<T>(fn: () => Promise<T>, maxAttempts = 2): Promise<T> {
+function rethrowNormalizedError(err: unknown): never {
+  if (err instanceof DOMException && err.name === "AbortError") {
+    throw err;
+  }
+  if (err instanceof GeminiClientError) {
+    throw err;
+  }
+  const { status, message, isQuotaError, retryAfterText } = extractErrorDetails(err);
+  throw new GeminiClientError({
+    message,
+    status,
+    code: isQuotaError ? "QUOTA_EXCEEDED" : "API_ERROR",
+    retryAfter: retryAfterText,
+  });
+}
+
+async function withRetry<T>(
+  fn: () => Promise<T>,
+  signal?: AbortSignal,
+  maxAttempts = 2
+): Promise<T> {
   let lastError: unknown;
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    if (signal?.aborted) {
+      throw new DOMException("Aborted", "AbortError");
+    }
     try {
       return await fn();
     } catch (err) {
+      if (signal?.aborted || (err instanceof DOMException && err.name === "AbortError")) {
+        throw new DOMException("Aborted", "AbortError");
+      }
       lastError = err;
       const { status, isDailyQuota } = extractErrorDetails(err);
       const retryable = status >= 500 || (status === 429 && !isDailyQuota);
@@ -226,12 +280,14 @@ async function withRetry<T>(fn: () => Promise<T>, maxAttempts = 2): Promise<T> {
 }
 
 async function synthesizeSingleWithFallback(params: {
+  ttsAi: GoogleGenAI;
   text: string;
   style: string;
   voiceName: string;
+  signal?: AbortSignal;
 }) {
   const buildRequest = (model: string) =>
-    ttsAi.models.generateContent({
+    params.ttsAi.models.generateContent({
       model,
       contents: [
         {
@@ -247,6 +303,7 @@ async function synthesizeSingleWithFallback(params: {
         },
       ],
       config: {
+        abortSignal: params.signal,
         responseModalities: ["AUDIO"],
         speechConfig: {
           voiceConfig: {
@@ -257,9 +314,15 @@ async function synthesizeSingleWithFallback(params: {
     });
 
   try {
-    const response = await withRetry(() => buildRequest("gemini-3.8-flash-lite-tts"));
+    const response = await withRetry(
+      () => buildRequest("gemini-3.8-flash-lite-tts"),
+      params.signal
+    );
     return { response, modelUsed: "gemini-3.8-flash-lite-tts" };
   } catch (err) {
+    if (params.signal?.aborted || (err instanceof DOMException && err.name === "AbortError")) {
+      throw new DOMException("Aborted", "AbortError");
+    }
     const parsed = extractErrorDetails(err);
     if (parsed.isQuotaError) {
       const fallbackResponse = await buildRequest("gemini-3.8-flash-tts");
@@ -309,9 +372,9 @@ function splitForTranslation(text: string, maxChunkSize = 3500): string[] {
 }
 
 function buildCombinedStyle(params: {
-  language: string;
-  emotion?: string;
-  pace?: string;
+  language: LanguageId;
+  emotion?: EmotionId;
+  pace?: PaceId;
   voicePersonaHint?: string;
   customStyle?: string;
 }): string {
@@ -334,47 +397,44 @@ function buildCombinedStyle(params: {
   return parts.join(". ");
 }
 
-async function startServer() {
-  const app = express();
-  app.use(express.json({ limit: "4mb" }));
+export async function translateTextClient(params: {
+  text: string;
+  targetLanguage: LanguageId;
+  signal?: AbortSignal;
+}): Promise<{
+  translatedText: string;
+  transliteration: string;
+  detectedSourceLanguage: string;
+}> {
+  try {
+    const { ai } = getClients();
+    const cleaned = params.text.trim();
+    if (!cleaned) {
+      throw new GeminiClientError({
+        message: "Please enter text to translate.",
+        status: 400,
+        code: "API_ERROR",
+      });
+    }
+    if (cleaned.length > MAX_TOTAL_TRANSLATE_CHARS) {
+      throw new GeminiClientError({
+        message: `Text exceeds the ${MAX_TOTAL_TRANSLATE_CHARS.toLocaleString()} character limit.`,
+        status: 400,
+        code: "API_ERROR",
+      });
+    }
 
-  app.get("/api/health", (_req, res) => {
-    res.json({ ok: true, hasKey: Boolean(process.env.GEMINI_API_KEY) });
-  });
+    const langInfo = LANGUAGE_GUIDANCE[params.targetLanguage] ?? LANGUAGE_GUIDANCE.english;
+    const chunks = splitForTranslation(cleaned, 3500);
 
-  app.post("/api/translate", async (req, res) => {
-    try {
-      if (!process.env.GEMINI_API_KEY) {
-        return res.status(500).json({
-          error: "GEMINI_API_KEY is not configured in environment secrets.",
-        });
-      }
+    const translatedParts: string[] = [];
+    let detectedLang = "";
+    let firstTransliteration = "";
 
-      const { text, targetLanguage = "english" } = req.body as {
-        text?: string;
-        targetLanguage?: string;
-      };
-
-      const cleaned = typeof text === "string" ? text.trim() : "";
-      if (!cleaned) {
-        return res.status(400).json({ error: "Please enter text to translate." });
-      }
-      if (cleaned.length > MAX_TOTAL_TRANSLATE_CHARS) {
-        return res.status(400).json({
-          error: `Text exceeds the ${MAX_TOTAL_TRANSLATE_CHARS.toLocaleString()} character limit.`,
-        });
-      }
-
-      const langInfo = LANGUAGE_GUIDANCE[targetLanguage] ?? LANGUAGE_GUIDANCE.english;
-      const chunks = splitForTranslation(cleaned, 3500);
-
-      const translatedParts: string[] = [];
-      let detectedLang = "";
-      let firstTransliteration = "";
-
-      for (let i = 0; i < chunks.length; i++) {
-        const chunkText = chunks[i];
-        const response = await withRetry(() =>
+    for (let i = 0; i < chunks.length; i++) {
+      const chunkText = chunks[i];
+      const response = await withRetry(
+        () =>
           ai.models.generateContent({
             model: "gemini-4-hydrogen",
             contents: `Translate or adapt the following text into natural, idiomatic ${langInfo.label} using its standard script. Preserve any inline pause markers like [pause:1s] or [pause:2s] verbatim in their natural places, and preserve emotional nuance and paragraph structure for voice-over narration.${
@@ -383,6 +443,7 @@ async function startServer() {
                 : " Leave transliteration as an empty string."
             }\n\nText:\n${chunkText}`,
             config: {
+              abortSignal: params.signal,
               thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
               responseMimeType: "application/json",
               responseSchema: {
@@ -404,186 +465,167 @@ async function startServer() {
                 required: ["translatedText", "transliteration", "detectedSourceLanguage"],
               },
             },
-          })
-        );
+          }),
+        params.signal
+      );
 
-        const raw = (response.text ?? "{}").trim();
-        const parsed = JSON.parse(raw) as {
-          translatedText: string;
-          transliteration: string;
-          detectedSourceLanguage: string;
-        };
-
-        translatedParts.push(parsed.translatedText);
-        if (i === 0) {
-          detectedLang = parsed.detectedSourceLanguage;
-          firstTransliteration = parsed.transliteration;
-        }
-      }
-
-      return res.json({
-        translatedText: translatedParts.join("\n\n"),
-        transliteration: chunks.length === 1 ? firstTransliteration : "",
-        detectedSourceLanguage: detectedLang,
-      });
-    } catch (err) {
-      const { status, message, isQuotaError, retryAfterText } = extractErrorDetails(err);
-      return res.status(status).json({
-        error: message,
-        code: isQuotaError ? "QUOTA_EXCEEDED" : "API_ERROR",
-        retryAfter: retryAfterText,
-      });
-    }
-  });
-
-  app.post("/api/preview", async (req, res) => {
-    try {
-      if (!process.env.GEMINI_API_KEY) {
-        return res.status(500).json({
-          error: "GEMINI_API_KEY is not configured in environment secrets.",
-        });
-      }
-
-      const {
-        language = "arabic",
-        voiceName = "Kore",
-        voicePersonaHint = "",
-        emotion = "touching",
-        pace = "normal",
-        customStyle = "",
-      } = req.body as {
-        language?: string;
-        voiceName?: string;
-        voicePersonaHint?: string;
-        emotion?: string;
-        pace?: string;
-        customStyle?: string;
+      const raw = (response.text ?? "{}").trim();
+      const parsed = JSON.parse(raw) as {
+        translatedText: string;
+        transliteration: string;
+        detectedSourceLanguage: string;
       };
 
-      const langInfo = LANGUAGE_GUIDANCE[language] ?? LANGUAGE_GUIDANCE.english;
-      const safeVoice = ALLOWED_VOICES.has(voiceName) ? voiceName : "Kore";
-      const combinedStyle = buildCombinedStyle({
-        language,
-        emotion,
-        pace,
-        voicePersonaHint,
-        customStyle,
-      });
-
-      const { response } = await synthesizeSingleWithFallback({
-        text: langInfo.previewText,
-        style: combinedStyle,
-        voiceName: safeVoice,
-      });
-
-      const base64Audio =
-        response.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
-
-      if (!base64Audio) {
-        return res.status(502).json({
-          error: "No preview audio was returned by the speech synthesis model.",
-        });
+      translatedParts.push(parsed.translatedText);
+      if (i === 0) {
+        detectedLang = parsed.detectedSourceLanguage;
+        firstTransliteration = parsed.transliteration;
       }
+    }
 
-      return res.json({
-        audioBase64: base64Audio,
-        mimeType: "audio/wav",
-        previewText: langInfo.previewText,
-      });
-    } catch (err) {
-      const { status, message, isQuotaError, retryAfterText } = extractErrorDetails(err);
-      return res.status(status).json({
-        error: message,
-        code: isQuotaError ? "QUOTA_EXCEEDED" : "API_ERROR",
-        retryAfter: retryAfterText,
+    return {
+      translatedText: translatedParts.join("\n\n"),
+      transliteration: chunks.length === 1 ? firstTransliteration : "",
+      detectedSourceLanguage: detectedLang,
+    };
+  } catch (err) {
+    rethrowNormalizedError(err);
+  }
+}
+
+export async function previewVoiceClient(params: {
+  language: LanguageId;
+  voiceName: string;
+  voicePersonaHint?: string;
+  emotion: EmotionId;
+  pace: PaceId;
+  customStyle?: string;
+  signal?: AbortSignal;
+}): Promise<{
+  audioBase64: string;
+  previewText: string;
+}> {
+  try {
+    const { ttsAi } = getClients();
+    const langInfo = LANGUAGE_GUIDANCE[params.language] ?? LANGUAGE_GUIDANCE.english;
+    const safeVoice = ALLOWED_VOICES.has(params.voiceName) ? params.voiceName : "Kore";
+    const combinedStyle = buildCombinedStyle({
+      language: params.language,
+      emotion: params.emotion,
+      pace: params.pace,
+      voicePersonaHint: params.voicePersonaHint,
+      customStyle: params.customStyle,
+    });
+
+    const { response } = await synthesizeSingleWithFallback({
+      ttsAi,
+      text: langInfo.previewText,
+      style: combinedStyle,
+      voiceName: safeVoice,
+      signal: params.signal,
+    });
+
+    const base64Audio =
+      response.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
+
+    if (!base64Audio) {
+      throw new GeminiClientError({
+        message: "No preview audio was returned by the speech synthesis model.",
+        status: 502,
+        code: "API_ERROR",
       });
     }
-  });
 
-  app.post("/api/tts", async (req, res) => {
-    try {
-      if (!process.env.GEMINI_API_KEY) {
-        return res.status(500).json({
-          error: "GEMINI_API_KEY is not configured in environment secrets.",
+    return {
+      audioBase64: base64Audio,
+      previewText: langInfo.previewText,
+    };
+  } catch (err) {
+    rethrowNormalizedError(err);
+  }
+}
+
+export async function synthesizeSpeechClient(params: {
+  text: string;
+  language: LanguageId;
+  voiceName: string;
+  voicePersonaHint?: string;
+  emotion: EmotionId;
+  pace: PaceId;
+  style?: string;
+  mode: "single" | "dialogue";
+  speaker1Name?: string;
+  speaker2Name?: string;
+  speaker2VoiceName?: string;
+  speaker2VoicePersonaHint?: string;
+  speaker2Text?: string;
+  signal?: AbortSignal;
+}): Promise<{
+  audioBase64: string;
+  modelUsed: string;
+}> {
+  try {
+    const { ttsAi } = getClients();
+    const cleanedText = params.text.trim();
+    if (!cleanedText) {
+      throw new GeminiClientError({
+        message: "Text is required to generate speech.",
+        status: 400,
+        code: "API_ERROR",
+      });
+    }
+    if (cleanedText.length > MAX_TTS_CHUNK_CHARS) {
+      throw new GeminiClientError({
+        message: `Single synthesis chunk exceeds ${MAX_TTS_CHUNK_CHARS} characters.`,
+        status: 400,
+        code: "API_ERROR",
+      });
+    }
+
+    const safeVoice1 = ALLOWED_VOICES.has(params.voiceName) ? params.voiceName : "Kore";
+    const safeVoice2 =
+      params.speaker2VoiceName && ALLOWED_VOICES.has(params.speaker2VoiceName)
+        ? params.speaker2VoiceName
+        : "Puck";
+
+    const combinedStyle1 = buildCombinedStyle({
+      language: params.language,
+      emotion: params.emotion,
+      pace: params.pace,
+      voicePersonaHint: params.voicePersonaHint,
+      customStyle: params.style,
+    });
+
+    if (params.mode === "dialogue") {
+      const cleanedText2 = (params.speaker2Text ?? "").trim();
+      if (!cleanedText2) {
+        throw new GeminiClientError({
+          message: "Second speaker line is required in dialogue mode.",
+          status: 400,
+          code: "API_ERROR",
+        });
+      }
+      if (cleanedText2.length > MAX_TTS_CHUNK_CHARS) {
+        throw new GeminiClientError({
+          message: `Second speaker chunk exceeds ${MAX_TTS_CHUNK_CHARS} characters.`,
+          status: 400,
+          code: "API_ERROR",
         });
       }
 
-      const {
-        text,
-        language = "arabic",
-        voiceName = "Kore",
-        voicePersonaHint = "",
-        emotion = "touching",
-        pace = "normal",
-        style = "",
-        mode = "single",
-        speaker1Name = "Speaker 1",
-        speaker2Name = "Speaker 2",
-        speaker2VoiceName = "Puck",
-        speaker2VoicePersonaHint = "",
-        speaker2Text = "",
-      } = req.body as {
-        text?: string;
-        language?: string;
-        voiceName?: string;
-        voicePersonaHint?: string;
-        emotion?: string;
-        pace?: string;
-        style?: string;
-        mode?: "single" | "dialogue";
-        speaker1Name?: string;
-        speaker2Name?: string;
-        speaker2VoiceName?: string;
-        speaker2VoicePersonaHint?: string;
-        speaker2Text?: string;
-      };
-
-      const cleanedText = typeof text === "string" ? text.trim() : "";
-      if (!cleanedText) {
-        return res.status(400).json({ error: "Text is required to generate speech." });
-      }
-      if (cleanedText.length > MAX_TTS_CHUNK_CHARS) {
-        return res.status(400).json({
-          error: `Single synthesis chunk exceeds ${MAX_TTS_CHUNK_CHARS} characters.`,
-        });
-      }
-
-      const safeVoice1 = ALLOWED_VOICES.has(voiceName) ? voiceName : "Kore";
-      const safeVoice2 = ALLOWED_VOICES.has(speaker2VoiceName) ? speaker2VoiceName : "Puck";
-
-      const combinedStyle1 = buildCombinedStyle({
-        language,
-        emotion,
-        pace,
-        voicePersonaHint,
-        customStyle: style,
+      const combinedStyle2 = buildCombinedStyle({
+        language: params.language,
+        emotion: params.emotion,
+        pace: params.pace,
+        voicePersonaHint: params.speaker2VoicePersonaHint,
+        customStyle: params.style,
       });
 
-      if (mode === "dialogue") {
-        const cleanedText2 = typeof speaker2Text === "string" ? speaker2Text.trim() : "";
-        if (!cleanedText2) {
-          return res.status(400).json({
-            error: "Second speaker line is required in dialogue mode.",
-          });
-        }
-        if (cleanedText2.length > MAX_TTS_CHUNK_CHARS) {
-          return res.status(400).json({
-            error: `Second speaker chunk exceeds ${MAX_TTS_CHUNK_CHARS} characters.`,
-          });
-        }
+      const s1 = (params.speaker1Name ?? "").trim() || "Speaker 1";
+      const s2 = (params.speaker2Name ?? "").trim() || "Speaker 2";
 
-        const combinedStyle2 = buildCombinedStyle({
-          language,
-          emotion,
-          pace,
-          voicePersonaHint: speaker2VoicePersonaHint,
-          customStyle: style,
-        });
-
-        const s1 = speaker1Name.trim() || "Speaker 1";
-        const s2 = speaker2Name.trim() || "Speaker 2";
-
-        const response = await withRetry(() =>
+      const response = await withRetry(
+        () =>
           ttsAi.models.generateContent({
             model: "gemini-3.8-flash-tts",
             contents: [
@@ -608,6 +650,7 @@ async function startServer() {
               },
             ],
             config: {
+              abortSignal: params.signal,
               responseModalities: ["AUDIO"],
               speechConfig: {
                 multiSpeakerVoiceConfig: {
@@ -628,75 +671,51 @@ async function startServer() {
                 },
               },
             },
-          })
-        );
-
-        const base64Audio =
-          response.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
-
-        if (!base64Audio) {
-          return res.status(502).json({
-            error: "No audio data was returned by the speech synthesis model.",
-          });
-        }
-
-        return res.json({
-          audioBase64: base64Audio,
-          mimeType: "audio/wav",
-          modelUsed: "gemini-3.8-flash-tts",
-        });
-      }
-
-      const { response, modelUsed } = await synthesizeSingleWithFallback({
-        text: cleanedText,
-        style: combinedStyle1,
-        voiceName: safeVoice1,
-      });
+          }),
+        params.signal
+      );
 
       const base64Audio =
         response.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
 
       if (!base64Audio) {
-        return res.status(502).json({
-          error: "No audio data was returned by the speech synthesis model.",
+        throw new GeminiClientError({
+          message: "No audio data was returned by the speech synthesis model.",
+          status: 502,
+          code: "API_ERROR",
         });
       }
 
-      return res.json({
+      return {
         audioBase64: base64Audio,
-        mimeType: "audio/wav",
-        modelUsed,
-      });
-    } catch (err) {
-      const { status, message, isQuotaError, retryAfterText } = extractErrorDetails(err);
-      return res.status(status).json({
-        error: message,
-        code: isQuotaError ? "QUOTA_EXCEEDED" : "API_ERROR",
-        retryAfter: retryAfterText,
-      });
+        modelUsed: "gemini-3.8-flash-tts",
+      };
     }
-  });
 
-  if (process.env.NODE_ENV !== "production") {
-    const { createServer: createViteServer } = await import("vite");
-    const vite = await createViteServer({
-      server: { middlewareMode: true },
-      appType: "spa",
+    const { response, modelUsed } = await synthesizeSingleWithFallback({
+      ttsAi,
+      text: cleanedText,
+      style: combinedStyle1,
+      voiceName: safeVoice1,
+      signal: params.signal,
     });
-    app.use(vite.middlewares);
-  } else {
-    const distDir = path.resolve(__dirname, "dist");
-    if (fs.existsSync(distDir)) {
-      app.use(express.static(distDir));
-      app.get("*", (_req, res) => {
-        res.sendFile(path.join(distDir, "index.html"));
+
+    const base64Audio =
+      response.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
+
+    if (!base64Audio) {
+      throw new GeminiClientError({
+        message: "No audio data was returned by the speech synthesis model.",
+        status: 502,
+        code: "API_ERROR",
       });
     }
+
+    return {
+      audioBase64: base64Audio,
+      modelUsed,
+    };
+  } catch (err) {
+    rethrowNormalizedError(err);
   }
-
-  app.listen(PORT, "0.0.0.0", () => {
-    console.log(`Server listening on http://0.0.0.0:${PORT}`);
-  });
 }
-
-startServer();
