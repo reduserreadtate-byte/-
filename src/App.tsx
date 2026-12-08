@@ -21,7 +21,9 @@ import {
   Mic,
   Moon,
   Music,
+  Pencil,
   Play,
+  Plus,
   RotateCcw,
   SlidersHorizontal,
   Square,
@@ -32,6 +34,7 @@ import {
   X,
 } from "lucide-react";
 import { AudioPlayerCard } from "./components/AudioPlayerCard";
+import { CustomVoiceModal } from "./components/CustomVoiceModal";
 import {
   CHUNK_SIZE_CHARS,
   EMOTION_OPTIONS,
@@ -43,7 +46,10 @@ import {
   STUDIO_LANGUAGES,
   UI_COPY,
   VOICE_PERSONAS,
+  customSpecToVoicePersona,
+  type BaseVoiceId,
   type BuiltInMusicId,
+  type CustomVoiceSpec,
   type EmotionId,
   type LanguageId,
   type PaceId,
@@ -59,9 +65,11 @@ import {
   clearAllHistoryClips,
   deleteHistoryClip,
   loadCachedPreview,
+  loadCustomVoices,
   loadHistoryClips,
   loadSettings,
   saveCachedPreview,
+  saveCustomVoices,
   saveHistoryClip,
   saveSettings,
   type StoredHistoryClip,
@@ -83,6 +91,15 @@ import {
 
 export default function App() {
   const initialSettings = useMemo(() => loadSettings(), []);
+  const initialCustomVoices = useMemo(() => loadCustomVoices(), []);
+  const initialVoiceIds = useMemo(
+    () =>
+      new Set([
+        ...initialCustomVoices.map((v) => v.id),
+        ...VOICE_PERSONAS.map((v) => v.id),
+      ]),
+    [initialCustomVoices]
+  );
 
   const [theme, setTheme] = useState<"dark" | "light">(
     initialSettings.theme === "light" ? "light" : "dark"
@@ -126,15 +143,23 @@ export default function App() {
   const [detectedSource, setDetectedSource] = useState<string>("");
   const [isTranslating, setIsTranslating] = useState<boolean>(false);
 
+  const [customVoices, setCustomVoices] =
+    useState<CustomVoiceSpec[]>(initialCustomVoices);
+  const [isCustomVoiceModalOpen, setIsCustomVoiceModalOpen] =
+    useState<boolean>(false);
+  const [editingCustomVoice, setEditingCustomVoice] =
+    useState<CustomVoiceSpec | null>(null);
+
   const [genderFilter, setGenderFilter] = useState<"all" | "male" | "female">("all");
   const [voicePersonaId, setVoicePersonaId] = useState<string>(
-    VOICE_PERSONAS.some((v) => v.id === initialSettings.voicePersonaId)
-      ? (initialSettings.voicePersonaId as string)
+    initialSettings.voicePersonaId && initialVoiceIds.has(initialSettings.voicePersonaId)
+      ? initialSettings.voicePersonaId
       : "tariq-doc"
   );
   const [speaker2PersonaId, setSpeaker2PersonaId] = useState<string>(
-    VOICE_PERSONAS.some((v) => v.id === initialSettings.speaker2PersonaId)
-      ? (initialSettings.speaker2PersonaId as string)
+    initialSettings.speaker2PersonaId &&
+      initialVoiceIds.has(initialSettings.speaker2PersonaId)
+      ? initialSettings.speaker2PersonaId
       : "salma-doc"
   );
   const [emotionId, setEmotionId] = useState<EmotionId>(
@@ -254,6 +279,10 @@ export default function App() {
   ]);
 
   useEffect(() => {
+    saveCustomVoices(customVoices);
+  }, [customVoices]);
+
+  useEffect(() => {
     loadHistoryClips().then((clips) => {
       setHistory(clips);
     });
@@ -334,19 +363,42 @@ export default function App() {
     [language]
   );
 
+  const allVoices = useMemo(
+    () => [...customVoices.map(customSpecToVoicePersona), ...VOICE_PERSONAS],
+    [customVoices]
+  );
+
+  const customVoicesAsPersonas = useMemo(
+    () => allVoices.filter((v) => v.isCustom),
+    [allVoices]
+  );
+
   const filteredVoices = useMemo(() => {
-    if (genderFilter === "all") return VOICE_PERSONAS;
-    return VOICE_PERSONAS.filter((v) => v.gender === genderFilter);
-  }, [genderFilter]);
+    if (genderFilter === "all") return allVoices;
+    return allVoices.filter((v) => v.gender === genderFilter);
+  }, [allVoices, genderFilter]);
+
+  const filteredCustomVoices = useMemo(
+    () => filteredVoices.filter((v) => v.isCustom),
+    [filteredVoices]
+  );
+
+  const filteredBuiltInVoices = useMemo(
+    () => filteredVoices.filter((v) => !v.isCustom),
+    [filteredVoices]
+  );
 
   const activeVoice = useMemo(
-    () => VOICE_PERSONAS.find((v) => v.id === voicePersonaId) ?? VOICE_PERSONAS[0],
-    [voicePersonaId]
+    () => allVoices.find((v) => v.id === voicePersonaId) ?? allVoices[0],
+    [allVoices, voicePersonaId]
   );
 
   const activeVoice2 = useMemo(
-    () => VOICE_PERSONAS.find((v) => v.id === speaker2PersonaId) ?? VOICE_PERSONAS[4],
-    [speaker2PersonaId]
+    () =>
+      allVoices.find((v) => v.id === speaker2PersonaId) ??
+      VOICE_PERSONAS[4] ??
+      allVoices[0],
+    [allVoices, speaker2PersonaId]
   );
 
   const activeEmotion = useMemo(
@@ -430,8 +482,69 @@ export default function App() {
   const handleGenderFilterChange = (nextGender: "all" | "male" | "female") => {
     setGenderFilter(nextGender);
     if (nextGender !== "all" && activeVoice.gender !== nextGender) {
-      const firstMatch = VOICE_PERSONAS.find((v) => v.gender === nextGender);
+      const firstMatch = allVoices.find((v) => v.gender === nextGender);
       if (firstMatch) setVoicePersonaId(firstMatch.id);
+    }
+  };
+
+  const handleOpenCreateCustomVoice = () => {
+    setEditingCustomVoice(null);
+    setIsCustomVoiceModalOpen(true);
+  };
+
+  const handleOpenEditCustomVoice = (spec: CustomVoiceSpec) => {
+    setEditingCustomVoice(spec);
+    setIsCustomVoiceModalOpen(true);
+  };
+
+  const handleSaveCustomVoice = (spec: CustomVoiceSpec) => {
+    setCustomVoices((prev) => {
+      const exists = prev.some((v) => v.id === spec.id);
+      if (exists) {
+        return prev.map((v) => (v.id === spec.id ? spec : v));
+      }
+      return [spec, ...prev];
+    });
+    setVoicePersonaId(spec.id);
+    if (genderFilter !== "all" && genderFilter !== spec.gender) {
+      setGenderFilter("all");
+    }
+    setIsCustomVoiceModalOpen(false);
+    setEditingCustomVoice(null);
+  };
+
+  const handleDeleteCustomVoice = (id: string) => {
+    setCustomVoices((prev) => prev.filter((v) => v.id !== id));
+    if (voicePersonaId === id) {
+      setVoicePersonaId("tariq-doc");
+    }
+    if (speaker2PersonaId === id) {
+      setSpeaker2PersonaId("salma-doc");
+    }
+  };
+
+  const handleTestCustomVoicePreview = async ({
+    baseVoice,
+    personaHint,
+  }: {
+    baseVoice: BaseVoiceId;
+    personaHint: string;
+  }): Promise<{ audioBase64?: string; error?: string }> => {
+    try {
+      const data = await previewVoiceClient({
+        language,
+        voiceName: baseVoice,
+        voicePersonaHint: personaHint,
+        emotion: emotionId,
+        pace: paceId,
+        customStyle,
+        isCustomVoice: true,
+      });
+      return { audioBase64: data.audioBase64 };
+    } catch (err) {
+      return {
+        error: formatApiError(err, "Failed to preview voice."),
+      };
     }
   };
 
@@ -605,8 +718,8 @@ export default function App() {
     if (err instanceof GeminiClientError) {
       if (err.code === "MISSING_API_KEY") {
         return uiLang === "ar"
-          ? "مفتاح VITE_GEMINI_API_KEY غير مضبوط في متغيرات البيئة (مثل إعدادات Vercel أو ملف .env)."
-          : "VITE_GEMINI_API_KEY is not configured in environment variables (such as Vercel Environment Variables or .env).";
+          ? "مفتاح Gemini API غير مضبوط على الخادم. يرجى التحقق من المفتاح في لوحة Settings > Secrets."
+          : "Gemini API key is not configured on the server. Please check your key in Settings > Secrets.";
       }
 
       const isQuota =
@@ -617,8 +730,8 @@ export default function App() {
       if (isQuota) {
         const waitNote = err.retryAfter ? ` (${err.retryAfter})` : "";
         return uiLang === "ar"
-          ? `تم بلوغ الحد اليومي المجاني لمحرك توليد الصوت (10 طلبات يومياً على الخطة المجانية)${waitNote}. يرجى استخدام مفتاح API مدفوع في متغير VITE_GEMINI_API_KEY للحصول على سعة أعلى دون انقطاع.`
-          : `Daily Free Tier speech quota reached (10 requests/day)${waitNote}. Use a billing-enabled key in VITE_GEMINI_API_KEY for higher limits.`;
+          ? `تم بلوغ الحد اليومي المجاني لمحرك توليد الصوت (10 طلبات يومياً على الخطة المجانية)${waitNote}. يمكنك تحديد مفتاح مدفوع من لوحة Settings > Secrets للحصول على سعة أعلى دون انقطاع.`
+          : `Daily Free Tier speech quota reached (10 requests/day)${waitNote}. You can select a billing-enabled API key in Settings > Secrets for higher limits.`;
       }
 
       if (
@@ -627,8 +740,8 @@ export default function App() {
           /API_KEY_INVALID|PERMISSION_DENIED|API key not valid/i.test(err.message))
       ) {
         return uiLang === "ar"
-          ? "مفتاح Gemini API (VITE_GEMINI_API_KEY) غير صالح أو يفتقر للصلاحيات المطلوبة."
-          : "Gemini API key (VITE_GEMINI_API_KEY) is invalid or missing permissions.";
+          ? "مفتاح Gemini API غير صالح أو يفتقر للصلاحيات المطلوبة. يرجى مراجعته في لوحة Settings > Secrets."
+          : "Gemini API key is invalid or missing permissions. Please check it in Settings > Secrets.";
       }
 
       return err.message || fallback;
@@ -678,9 +791,9 @@ export default function App() {
     if (previewingVoiceId || isGenerating) return;
 
     const persona =
-      VOICE_PERSONAS.find((v) => v.id === targetPersonaId) ?? activeVoice;
+      allVoices.find((v) => v.id === targetPersonaId) ?? activeVoice;
 
-    const cacheKey = `${persona.id}|${language}|${emotionId}|${paceId}|${customStyle.trim()}`;
+    const cacheKey = `${persona.id}|${persona.baseVoice}|${persona.personaHint}|${language}|${emotionId}|${paceId}|${customStyle.trim()}`;
     const label =
       uiLang === "ar"
         ? persona.arName.split("—")[0].trim()
@@ -719,6 +832,7 @@ export default function App() {
         emotion: emotionId,
         pace: paceId,
         customStyle,
+        isCustomVoice: Boolean(persona.isCustom),
       });
 
       previewCacheRef.current.set(cacheKey, data.audioBase64);
@@ -821,6 +935,7 @@ export default function App() {
               pace: paceId,
               style: customStyle,
               mode: "single",
+              isCustomVoice: Boolean(singlePersona.isCustom),
               signal: controller.signal,
             });
             segments.push({ type: "wav", base64: data.audioBase64 });
@@ -868,6 +983,7 @@ export default function App() {
               pace: paceId,
               style: customStyle,
               mode: "single",
+              isCustomVoice: Boolean(activeVoice.isCustom),
               signal: controller.signal,
             });
             assemblySegments.push({ type: "wav", base64: data.audioBase64 });
@@ -917,6 +1033,7 @@ export default function App() {
         language,
         mode,
         voicePersonaId,
+        voiceLabel: activeVoiceShortName,
         speaker2PersonaId: mode === "dialogue" ? speaker2PersonaId : undefined,
         emotionId,
         paceId,
@@ -1497,27 +1614,38 @@ export default function App() {
                         {t.voiceLabel}
                       </span>
 
-                      <div className="flex items-center gap-1 p-0.5 bg-slate-100 dark:bg-zinc-950 border border-slate-200 dark:border-zinc-800 rounded-lg">
-                        {(
-                          [
-                            { id: "all", label: t.genderAll },
-                            { id: "male", label: t.genderMale },
-                            { id: "female", label: t.genderFemale },
-                          ] as const
-                        ).map((g) => (
-                          <button
-                            key={g.id}
-                            type="button"
-                            onClick={() => handleGenderFilterChange(g.id)}
-                            className={`px-2 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                              genderFilter === g.id
-                                ? "bg-white dark:bg-zinc-800 text-slate-900 dark:text-zinc-100 shadow-xs"
-                                : "text-slate-600 dark:text-zinc-400 hover:text-slate-900 dark:hover:text-zinc-200"
-                            }`}
-                          >
-                            {g.label}
-                          </button>
-                        ))}
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <div className="flex items-center gap-1 p-0.5 bg-slate-100 dark:bg-zinc-950 border border-slate-200 dark:border-zinc-800 rounded-lg">
+                          {(
+                            [
+                              { id: "all", label: t.genderAll },
+                              { id: "male", label: t.genderMale },
+                              { id: "female", label: t.genderFemale },
+                            ] as const
+                          ).map((g) => (
+                            <button
+                              key={g.id}
+                              type="button"
+                              onClick={() => handleGenderFilterChange(g.id)}
+                              className={`px-2 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                                genderFilter === g.id
+                                  ? "bg-white dark:bg-zinc-800 text-slate-900 dark:text-zinc-100 shadow-xs"
+                                  : "text-slate-600 dark:text-zinc-400 hover:text-slate-900 dark:hover:text-zinc-200"
+                              }`}
+                            >
+                              {g.label}
+                            </button>
+                          ))}
+                        </div>
+
+                        <button
+                          type="button"
+                          onClick={handleOpenCreateCustomVoice}
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-teal-800 dark:text-emerald-300 bg-teal-50 dark:bg-emerald-950/60 hover:bg-teal-100 dark:hover:bg-emerald-900/60 border border-teal-200 dark:border-emerald-800/70 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                        >
+                          <Plus className="w-3.5 h-3.5" />
+                          <span>{t.addCustomVoiceBtn}</span>
+                        </button>
                       </div>
                     </div>
 
@@ -1529,11 +1657,30 @@ export default function App() {
                         onChange={(e) => setVoicePersonaId(e.target.value)}
                         className="flex-1 min-w-0 px-3.5 py-2.5 text-sm bg-slate-50 dark:bg-zinc-950 border border-slate-200 dark:border-zinc-800 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-700/30 dark:focus:ring-emerald-500/30 focus:border-teal-700 dark:focus:border-emerald-500 text-slate-900 dark:text-zinc-100"
                       >
-                        {filteredVoices.map((v) => (
-                          <option key={v.id} value={v.id}>
-                            {uiLang === "ar" ? v.arName : v.enName}
-                          </option>
-                        ))}
+                        {filteredCustomVoices.length > 0 ? (
+                          <>
+                            <optgroup label={t.customVoicesGroup}>
+                              {filteredCustomVoices.map((v) => (
+                                <option key={v.id} value={v.id}>
+                                  {uiLang === "ar" ? v.arName : v.enName}
+                                </option>
+                              ))}
+                            </optgroup>
+                            <optgroup label={t.builtInVoicesGroup}>
+                              {filteredBuiltInVoices.map((v) => (
+                                <option key={v.id} value={v.id}>
+                                  {uiLang === "ar" ? v.arName : v.enName}
+                                </option>
+                              ))}
+                            </optgroup>
+                          </>
+                        ) : (
+                          filteredBuiltInVoices.map((v) => (
+                            <option key={v.id} value={v.id}>
+                              {uiLang === "ar" ? v.arName : v.enName}
+                            </option>
+                          ))
+                        )}
                       </select>
 
                       <button
@@ -1555,13 +1702,39 @@ export default function App() {
                       </button>
                     </div>
 
-                    <p className="text-xs text-slate-500 dark:text-zinc-400 leading-relaxed">
-                      {uiLang === "ar" ? activeVoice.arDescription : activeVoice.enDescription}
-                      {" · "}
-                      <span className="text-slate-700 dark:text-zinc-300">
-                        {uiLang === "ar" ? activeVoice.arBestFor : activeVoice.enBestFor}
-                      </span>
-                    </p>
+                    <div className="flex flex-wrap items-start justify-between gap-2">
+                      <p className="text-xs text-slate-500 dark:text-zinc-400 leading-relaxed flex-1 min-w-[200px]">
+                        {uiLang === "ar" ? activeVoice.arDescription : activeVoice.enDescription}
+                        {" · "}
+                        <span className="text-slate-700 dark:text-zinc-300">
+                          {uiLang === "ar" ? activeVoice.arBestFor : activeVoice.enBestFor}
+                        </span>
+                      </p>
+
+                      {activeVoice.isCustom && activeVoice.customSpec && (
+                        <div className="flex items-center gap-2 shrink-0 text-xs">
+                          <button
+                            type="button"
+                            onClick={() => handleOpenEditCustomVoice(activeVoice.customSpec!)}
+                            className="inline-flex items-center gap-1 text-teal-700 dark:text-emerald-400 hover:underline whitespace-nowrap shrink-0 cursor-pointer"
+                          >
+                            <Pencil className="w-3 h-3" />
+                            <span>{t.editCustomVoiceBtn}</span>
+                          </button>
+                          <span className="text-slate-300 dark:text-zinc-700" aria-hidden="true">
+                            ·
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => handleDeleteCustomVoice(activeVoice.id)}
+                            className="inline-flex items-center gap-1 text-red-600 dark:text-red-400 hover:underline whitespace-nowrap shrink-0 cursor-pointer"
+                          >
+                            <Trash2 className="w-3 h-3" />
+                            <span>{t.deleteCustomVoiceBtn}</span>
+                          </button>
+                        </div>
+                      )}
+                    </div>
 
                     {mode === "dialogue" && (
                       <div className="pt-3 border-t border-slate-100 dark:border-zinc-800">
@@ -1578,11 +1751,30 @@ export default function App() {
                             onChange={(e) => setSpeaker2PersonaId(e.target.value)}
                             className="flex-1 min-w-0 px-3.5 py-2.5 text-sm bg-slate-50 dark:bg-zinc-950 border border-slate-200 dark:border-zinc-800 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-700/30 dark:focus:ring-emerald-500/30 focus:border-teal-700 dark:focus:border-emerald-500 text-slate-900 dark:text-zinc-100"
                           >
-                            {VOICE_PERSONAS.map((v) => (
-                              <option key={v.id} value={v.id}>
-                                {uiLang === "ar" ? v.arName : v.enName}
-                              </option>
-                            ))}
+                            {customVoicesAsPersonas.length > 0 ? (
+                              <>
+                                <optgroup label={t.customVoicesGroup}>
+                                  {customVoicesAsPersonas.map((v) => (
+                                    <option key={v.id} value={v.id}>
+                                      {uiLang === "ar" ? v.arName : v.enName}
+                                    </option>
+                                  ))}
+                                </optgroup>
+                                <optgroup label={t.builtInVoicesGroup}>
+                                  {VOICE_PERSONAS.map((v) => (
+                                    <option key={v.id} value={v.id}>
+                                      {uiLang === "ar" ? v.arName : v.enName}
+                                    </option>
+                                  ))}
+                                </optgroup>
+                              </>
+                            ) : (
+                              VOICE_PERSONAS.map((v) => (
+                                <option key={v.id} value={v.id}>
+                                  {uiLang === "ar" ? v.arName : v.enName}
+                                </option>
+                              ))
+                            )}
                           </select>
 
                           <button
@@ -1979,17 +2171,28 @@ export default function App() {
           id="voices"
           className="max-w-[1200px] mx-auto px-6 py-10 border-t border-slate-200 dark:border-zinc-800"
         >
-          <div className="mb-6">
-            <h2 className="text-lg font-bold text-slate-900 dark:text-zinc-100">
-              {t.voicesShowcaseTitle}
-            </h2>
-            <p className="mt-1 text-sm text-slate-600 dark:text-zinc-400">
-              {t.voicesShowcaseSubtitle}
-            </p>
+          <div className="flex flex-wrap items-end justify-between gap-4 mb-6">
+            <div>
+              <h2 className="text-lg font-bold text-slate-900 dark:text-zinc-100">
+                {t.voicesShowcaseTitle}
+              </h2>
+              <p className="mt-1 text-sm text-slate-600 dark:text-zinc-400">
+                {t.voicesShowcaseSubtitle}
+              </p>
+            </div>
+
+            <button
+              type="button"
+              onClick={handleOpenCreateCustomVoice}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-teal-800 dark:text-emerald-300 bg-teal-50 dark:bg-emerald-950/60 hover:bg-teal-100 dark:hover:bg-emerald-900/60 border border-teal-200 dark:border-emerald-800/70 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <Plus className="w-3.5 h-3.5" />
+              <span>{t.addCustomVoiceBtn}</span>
+            </button>
           </div>
 
           <div className="bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 rounded-xl divide-y divide-slate-200 dark:divide-zinc-800">
-            {VOICE_PERSONAS.map((v) => {
+            {allVoices.map((v) => {
               const isSelected = voicePersonaId === v.id;
               const isPreviewingThis = previewingVoiceId === v.id;
               return (
@@ -2002,6 +2205,14 @@ export default function App() {
                       <span className="text-sm font-semibold text-slate-900 dark:text-zinc-100">
                         {uiLang === "ar" ? v.arName : v.enName}
                       </span>
+                      {v.isCustom && (
+                        <>
+                          <span aria-hidden="true">·</span>
+                          <span className="font-medium text-teal-700 dark:text-emerald-400">
+                            {t.customVoicesGroup}
+                          </span>
+                        </>
+                      )}
                       <span aria-hidden="true">·</span>
                       <span>
                         {v.gender === "male"
@@ -2020,7 +2231,29 @@ export default function App() {
                     </p>
                   </div>
 
-                  <div className="flex items-center gap-2 shrink-0">
+                  <div className="flex flex-wrap items-center gap-2 shrink-0">
+                    {v.isCustom && v.customSpec && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => handleOpenEditCustomVoice(v.customSpec!)}
+                          aria-label={t.editCustomVoiceBtn}
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-700 dark:text-zinc-200 bg-slate-100 dark:bg-zinc-800 hover:bg-slate-200 dark:hover:bg-zinc-700 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                        >
+                          <Pencil className="w-3.5 h-3.5" />
+                          <span>{t.editCustomVoiceBtn}</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleDeleteCustomVoice(v.id)}
+                          aria-label={t.deleteCustomVoiceBtn}
+                          className="p-1.5 text-slate-400 hover:text-red-600 dark:text-zinc-500 dark:hover:text-red-400 rounded-md transition-colors cursor-pointer"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </>
+                    )}
+
                     <button
                       type="button"
                       onClick={() => handlePreviewVoice(v.id)}
@@ -2092,7 +2325,7 @@ export default function App() {
             <div className="bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 rounded-xl overflow-hidden divide-y divide-slate-200 dark:divide-zinc-800">
               {history.map((item) => {
                 const langMeta = STUDIO_LANGUAGES.find((l) => l.id === item.language);
-                const personaMeta = VOICE_PERSONAS.find((v) => v.id === item.voicePersonaId);
+                const personaMeta = allVoices.find((v) => v.id === item.voicePersonaId);
                 const emoMeta = EMOTION_OPTIONS.find((e) => e.id === item.emotionId);
 
                 return (
@@ -2111,7 +2344,7 @@ export default function App() {
                             ? (uiLang === "ar" ? personaMeta.arName : personaMeta.enName)
                                 .split("—")[0]
                                 .trim()
-                            : item.voicePersonaId}
+                            : item.voiceLabel || item.voicePersonaId}
                         </span>
                         <span aria-hidden="true">·</span>
                         <span>{uiLang === "ar" ? emoMeta?.arLabel : emoMeta?.enLabel}</span>
@@ -2160,7 +2393,10 @@ export default function App() {
                           setText(item.text);
                           if (item.speaker2Text) setSpeaker2Text(item.speaker2Text);
                           if (personaMeta) setVoicePersonaId(personaMeta.id);
-                          if (item.speaker2PersonaId) {
+                          if (
+                            item.speaker2PersonaId &&
+                            allVoices.some((v) => v.id === item.speaker2PersonaId)
+                          ) {
                             setSpeaker2PersonaId(item.speaker2PersonaId);
                           }
                           if (emoMeta) setEmotionId(emoMeta.id);
@@ -2207,6 +2443,18 @@ export default function App() {
           </span>
         </div>
       </footer>
+
+      <CustomVoiceModal
+        isOpen={isCustomVoiceModalOpen}
+        editingVoice={editingCustomVoice}
+        uiLang={uiLang}
+        onClose={() => {
+          setIsCustomVoiceModalOpen(false);
+          setEditingCustomVoice(null);
+        }}
+        onSave={handleSaveCustomVoice}
+        onTestPreview={handleTestCustomVoicePreview}
+      />
     </div>
   );
 }

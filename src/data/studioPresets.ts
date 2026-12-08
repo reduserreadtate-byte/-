@@ -36,6 +36,22 @@ export interface LanguageOption {
   speaker2DefaultSample: string;
 }
 
+export type VoiceAge = "young" | "adult" | "mature";
+export type VoicePitch = "deep" | "balanced" | "bright";
+export type VoiceTexture = "warm" | "crisp" | "raspy" | "soft" | "authoritative";
+
+export interface CustomVoiceSpec {
+  id: string;
+  name: string;
+  gender: "female" | "male";
+  baseVoice: BaseVoiceId;
+  age: VoiceAge;
+  pitch: VoicePitch;
+  texture: VoiceTexture;
+  description: string;
+  bestFor?: string;
+}
+
 export interface VoicePersona {
   id: string;
   baseVoice: BaseVoiceId;
@@ -47,6 +63,8 @@ export interface VoicePersona {
   arBestFor: string;
   enBestFor: string;
   personaHint: string;
+  isCustom?: boolean;
+  customSpec?: CustomVoiceSpec;
 }
 
 export interface EmotionOption {
@@ -254,6 +272,104 @@ export const STUDIO_LANGUAGES: LanguageOption[] = [
       "맞아요, 차분하고 따뜻한 어조가 이야기에 깊은 여운을 더해줍니다.",
   },
 ];
+
+export const BASE_VOICE_OPTIONS: {
+  id: BaseVoiceId;
+  gender: "male" | "female";
+  arLabel: string;
+  enLabel: string;
+}[] = [
+  { id: "Charon", gender: "male", arLabel: "Charon — رخيم ووقور", enLabel: "Charon — Deep & Grounded" },
+  { id: "Fenrir", gender: "male", arLabel: "Fenrir — دافئ ووجداني", enLabel: "Fenrir — Warm & Expressive" },
+  { id: "Puck", gender: "male", arLabel: "Puck — حيوي ومشرق", enLabel: "Puck — Crisp & Energetic" },
+  { id: "Kore", gender: "female", arLabel: "Kore — رصين وواضح", enLabel: "Kore — Poised & Clear" },
+  { id: "Zephyr", gender: "female", arLabel: "Zephyr — ناعم وشجي", enLabel: "Zephyr — Soft & Lyrical" },
+];
+
+export const VOICE_AGE_OPTIONS: {
+  id: VoiceAge;
+  arLabel: string;
+  enLabel: string;
+  promptHint: string;
+}[] = [
+  { id: "young", arLabel: "شبابي", enLabel: "Young", promptHint: "young adult" },
+  { id: "adult", arLabel: "متوسط العمر", enLabel: "Adult", promptHint: "adult" },
+  { id: "mature", arLabel: "ناضج ووقور", enLabel: "Mature", promptHint: "mature, seasoned" },
+];
+
+export const VOICE_PITCH_OPTIONS: {
+  id: VoicePitch;
+  arLabel: string;
+  enLabel: string;
+  promptHint: string;
+}[] = [
+  { id: "deep", arLabel: "عميق / رخيم", enLabel: "Deep", promptHint: "deep resonant low-register" },
+  { id: "balanced", arLabel: "متوازن", enLabel: "Balanced", promptHint: "balanced natural mid-register" },
+  { id: "bright", arLabel: "مشرق / حاد", enLabel: "Bright", promptHint: "bright, clear upper-register" },
+];
+
+export const VOICE_TEXTURE_OPTIONS: {
+  id: VoiceTexture;
+  arLabel: string;
+  enLabel: string;
+  promptHint: string;
+}[] = [
+  { id: "warm", arLabel: "دافئ", enLabel: "Warm", promptHint: "warm and heartfelt timbre" },
+  { id: "authoritative", arLabel: "رصين / فخم", enLabel: "Authoritative", promptHint: "commanding, cinematic gravitas" },
+  { id: "crisp", arLabel: "صافي وإذاعي", enLabel: "Crisp", promptHint: "crisp broadcast-clarity diction" },
+  { id: "soft", arLabel: "ناعم وهادئ", enLabel: "Soft", promptHint: "soft, gentle, intimate breathiness" },
+  { id: "raspy", arLabel: "ببحّة درامية", enLabel: "Textured / Raspy", promptHint: "subtle dramatic gravelly texture" },
+];
+
+export function buildCustomVoicePersonaHint(spec: {
+  gender: "male" | "female";
+  age: VoiceAge;
+  pitch: VoicePitch;
+  texture: VoiceTexture;
+  description: string;
+}): string {
+  const ageHint =
+    VOICE_AGE_OPTIONS.find((a) => a.id === spec.age)?.promptHint ?? "adult";
+  const pitchHint =
+    VOICE_PITCH_OPTIONS.find((p) => p.id === spec.pitch)?.promptHint ?? "balanced";
+  const textureHint =
+    VOICE_TEXTURE_OPTIONS.find((t) => t.id === spec.texture)?.promptHint ?? "warm timbre";
+  const genderWord = spec.gender === "male" ? "male" : "female";
+  const baseProfile = `Custom voice persona design: ${ageHint} ${genderWord} narrator with ${pitchHint} pitch and ${textureHint}`;
+  const notes = spec.description.trim();
+  return notes ? `${baseProfile}. Character description: ${notes}` : baseProfile;
+}
+
+export function customSpecToVoicePersona(spec: CustomVoiceSpec): VoicePersona {
+  const ageMeta = VOICE_AGE_OPTIONS.find((a) => a.id === spec.age);
+  const pitchMeta = VOICE_PITCH_OPTIONS.find((p) => p.id === spec.pitch);
+  const textureMeta = VOICE_TEXTURE_OPTIONS.find((t) => t.id === spec.texture);
+
+  const arTraits = [ageMeta?.arLabel, pitchMeta?.arLabel, textureMeta?.arLabel]
+    .filter(Boolean)
+    .join(" · ");
+  const enTraits = [ageMeta?.enLabel, pitchMeta?.enLabel, textureMeta?.enLabel]
+    .filter(Boolean)
+    .join(" · ");
+
+  const desc = spec.description.trim();
+  const bestFor = spec.bestFor?.trim();
+
+  return {
+    id: spec.id,
+    baseVoice: spec.baseVoice,
+    gender: spec.gender,
+    arName: `${spec.name} — صوت مخصص`,
+    enName: `${spec.name} — Custom Voice`,
+    arDescription: desc || arTraits,
+    enDescription: desc || enTraits,
+    arBestFor: bestFor || arTraits,
+    enBestFor: bestFor || enTraits,
+    personaHint: buildCustomVoicePersonaHint(spec),
+    isCustom: true,
+    customSpec: spec,
+  };
+}
 
 export const VOICE_PERSONAS: VoicePersona[] = [
   {
@@ -493,6 +609,32 @@ export const UI_COPY = {
     genderFemale: "أصوات نسائية",
     voiceLabel: "قائمة الأصوات المتنوعة",
     voice2Label: "صوت المتحدث الثاني",
+    customVoicesGroup: "الأصوات المخصصة",
+    builtInVoicesGroup: "الأصوات المدمجة",
+    addCustomVoiceBtn: "صوت مخصص",
+    editCustomVoiceBtn: "تعديل",
+    deleteCustomVoiceBtn: "حذف",
+    customVoiceModalTitleCreate: "تصميم صوت مخصص جديد",
+    customVoiceModalTitleEdit: "تعديل الصوت المخصص",
+    customVoiceModalSubtitle:
+      "حدّد الخصائص الصوتية ووصف الشخصية ليقوم المحرك بتوليد نبرة مخصصة بدقة في جميع اللغات.",
+    customVoiceNameLabel: "اسم الصوت",
+    customVoiceNamePlaceholder: "مثال: صوت راوٍ تاريخي هادئ",
+    customVoiceGenderLabel: "النوع",
+    customVoiceBaseLabel: "النواة الصوتية الأساسية",
+    customVoiceAgeLabel: "الفئة العمرية",
+    customVoicePitchLabel: "طبقة الصوت",
+    customVoiceTextureLabel: "خامة الصوت",
+    customVoiceDescLabel: "وصف الشخصية والأداء (اختياري)",
+    customVoiceDescPlaceholder:
+      "صف أسلوب النطق المطلوب بحرية (مثال: صوت حكيم وقور بنبرة دافئة عميقة تناسب الأفلام الوثائقية والقصص المؤثرة)",
+    customVoiceBestForLabel: "مجال الاستخدام (اختياري)",
+    customVoiceBestForPlaceholder: "مثال: وثائقيات · قصص · بودكاست",
+    customVoiceTestBtn: "معاينة قبل الحفظ",
+    customVoiceSaveBtn: "حفظ الصوت",
+    customVoiceUpdateBtn: "حفظ التعديلات",
+    customVoiceCancelBtn: "إلغاء",
+    customVoiceNameRequired: "يرجى إدخال اسم للصوت المخصص.",
     previewBtn: "معاينة الصوت",
     previewing: "جاري المعاينة...",
     emotionLabel: "نبرة المشاعر",
@@ -528,7 +670,7 @@ export const UI_COPY = {
     examplesSubtitle: "انقر على أي نموذج لتحميله في الاستوديو وتجربة النبرة ووقفات الصمت مباشرة.",
     useExample: "تحميل في الاستوديو",
     voicesShowcaseTitle: "مكتبة الأصوات المتنوعة (رجال ونساء)",
-    voicesShowcaseSubtitle: "معاينة فورية لأي صوت باللغة والمشاعر المختارة قبل التوليد الكامل.",
+    voicesShowcaseSubtitle: "معاينة فورية لأي صوت باللغة والمشاعر المختارة قبل التوليد الكامل، مع إمكانية تصميم أصواتك الخاصة.",
     selectVoice: "اختيار",
     selectedVoice: "مختار",
     historyTitle: "السجل المحفوظ",
@@ -588,6 +730,32 @@ export const UI_COPY = {
     genderFemale: "Female Voices",
     voiceLabel: "Voice Selection",
     voice2Label: "Second Speaker Voice",
+    customVoicesGroup: "Custom Voices",
+    builtInVoicesGroup: "Built-in Voices",
+    addCustomVoiceBtn: "Custom Voice",
+    editCustomVoiceBtn: "Edit",
+    deleteCustomVoiceBtn: "Delete",
+    customVoiceModalTitleCreate: "Design Custom Voice",
+    customVoiceModalTitleEdit: "Edit Custom Voice",
+    customVoiceModalSubtitle:
+      "Configure vocal traits and persona notes so the synthesis engine crafts your custom voice across all languages.",
+    customVoiceNameLabel: "Voice Name",
+    customVoiceNamePlaceholder: "e.g., Calm Historical Narrator",
+    customVoiceGenderLabel: "Gender",
+    customVoiceBaseLabel: "Base Vocal Core",
+    customVoiceAgeLabel: "Age Profile",
+    customVoicePitchLabel: "Pitch Register",
+    customVoiceTextureLabel: "Vocal Texture",
+    customVoiceDescLabel: "Persona & Delivery Description (optional)",
+    customVoiceDescPlaceholder:
+      "Describe the vocal personality freely (e.g., Wise, resonant documentary narrator with warm breathing and unhurried pauses)",
+    customVoiceBestForLabel: "Best Used For (optional)",
+    customVoiceBestForPlaceholder: "e.g., Documentaries · Stories · Podcasts",
+    customVoiceTestBtn: "Test Preview",
+    customVoiceSaveBtn: "Save Voice",
+    customVoiceUpdateBtn: "Save Changes",
+    customVoiceCancelBtn: "Cancel",
+    customVoiceNameRequired: "Please enter a name for the custom voice.",
     previewBtn: "Preview Voice",
     previewing: "Previewing...",
     emotionLabel: "Emotional Tone",
@@ -623,7 +791,7 @@ export const UI_COPY = {
     examplesSubtitle: "Click any sample to load its language, emotional tone, and pause timing into the studio.",
     useExample: "Load into Studio",
     voicesShowcaseTitle: "Voice Catalog (Male & Female)",
-    voicesShowcaseSubtitle: "Preview any speaker live in your currently chosen language and emotion.",
+    voicesShowcaseSubtitle: "Preview any speaker live in your currently chosen language and emotion, or design your own custom voice.",
     selectVoice: "Select",
     selectedVoice: "Selected",
     historyTitle: "Saved Browser History",

@@ -1,3 +1,5 @@
+import type { CustomVoiceSpec } from "../data/studioPresets";
+
 export interface StudioSettings {
   theme: "dark" | "light";
   uiLang: "ar" | "en";
@@ -23,6 +25,7 @@ export interface StoredHistoryClip {
   language: string;
   mode: "single" | "dialogue";
   voicePersonaId: string;
+  voiceLabel?: string;
   speaker2PersonaId?: string;
   emotionId: string;
   paceId: string;
@@ -33,12 +36,36 @@ export interface StoredHistoryClip {
 }
 
 const SETTINGS_KEY = "sada-studio-settings-v1";
+const CUSTOM_VOICES_KEY = "sada-custom-voices-v1";
 const THEME_KEY = "sada-theme";
 const DB_NAME = "sada-studio-db";
 const DB_VERSION = 2;
 const STORE_NAME = "clips";
 const PREVIEW_STORE = "previews";
 const MAX_STORED_CLIPS = 20;
+
+export function loadCustomVoices(): CustomVoiceSpec[] {
+  try {
+    const raw = localStorage.getItem(CUSTOM_VOICES_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(
+      (item): item is CustomVoiceSpec =>
+        Boolean(item && typeof item.id === "string" && typeof item.name === "string")
+    );
+  } catch {
+    return [];
+  }
+}
+
+export function saveCustomVoices(voices: CustomVoiceSpec[]): void {
+  try {
+    localStorage.setItem(CUSTOM_VOICES_KEY, JSON.stringify(voices));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
 
 export function loadSettings(): Partial<StudioSettings> {
   try {
