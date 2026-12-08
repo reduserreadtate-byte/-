@@ -3,51 +3,18 @@ import express, { type Request, type Response } from "express";
 import path from "node:path";
 import { createServer as createViteServer } from "vite";
 import {
-  GeminiServerError,
+  createRequestAbortController,
   normalizeEmotionId,
   normalizeLanguageId,
   normalizePaceId,
   previewVoiceServer,
+  readOptionalString,
+  sendRouteError,
   synthesizeSpeechServer,
   translateTextServer,
-} from "./server/gemini.ts";
+} from "./server/gemini.mjs";
 
 const PORT = Number(process.env.PORT) || 3000;
-
-function readOptionalString(value: unknown, maxLen: number): string | undefined {
-  if (typeof value !== "string") return undefined;
-  return value.slice(0, maxLen);
-}
-
-function createRequestAbortController(res: Response): AbortController {
-  const controller = new AbortController();
-  res.on("close", () => {
-    if (!res.writableEnded) {
-      controller.abort();
-    }
-  });
-  return controller;
-}
-
-function sendRouteError(res: Response, err: unknown): void {
-  if (res.headersSent || res.writableEnded) {
-    return;
-  }
-  if (err instanceof DOMException && err.name === "AbortError") {
-    res.status(499).json({ error: "Request aborted", code: "API_ERROR" });
-    return;
-  }
-  if (err instanceof GeminiServerError) {
-    res.status(err.status).json({
-      error: err.message,
-      code: err.code,
-      retryAfter: err.retryAfter,
-    });
-    return;
-  }
-  const message = err instanceof Error ? err.message : "Internal server error";
-  res.status(500).json({ error: message, code: "API_ERROR" });
-}
 
 async function startServer() {
   const app = express();

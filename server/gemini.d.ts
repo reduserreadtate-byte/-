@@ -1,0 +1,86 @@
+import type { IncomingMessage, ServerResponse } from "node:http";
+import type { EmotionId, LanguageId, PaceId } from "../src/data/studioPresets";
+
+export type GeminiErrorCode = "MISSING_API_KEY" | "QUOTA_EXCEEDED" | "API_ERROR";
+
+export declare class GeminiServerError extends Error {
+  status: number;
+  code: GeminiErrorCode;
+  retryAfter?: string;
+  constructor(params: {
+    message: string;
+    status: number;
+    code: GeminiErrorCode;
+    retryAfter?: string;
+  });
+}
+
+export declare const MAX_TOTAL_TRANSLATE_CHARS: number;
+export declare const MAX_TTS_CHUNK_CHARS: number;
+
+export declare function normalizeLanguageId(value: unknown): LanguageId;
+export declare function normalizeEmotionId(value: unknown): EmotionId;
+export declare function normalizePaceId(value: unknown): PaceId;
+export declare function readOptionalString(value: unknown, maxLen: number): string | undefined;
+
+export declare function sendJson(
+  res: ServerResponse,
+  status: number,
+  payload: unknown
+): void;
+
+export declare function sendRouteError(res: ServerResponse, err: unknown): void;
+
+export declare function createRequestAbortController(
+  res: ServerResponse
+): AbortController;
+
+export declare function readJsonBody(
+  req: IncomingMessage & { body?: unknown },
+  maxBytes?: number
+): Promise<Record<string, unknown>>;
+
+export declare function translateTextServer(params: {
+  text: string;
+  targetLanguage: LanguageId;
+  signal?: AbortSignal;
+}): Promise<{
+  translatedText: string;
+  transliteration: string;
+  detectedSourceLanguage: string;
+}>;
+
+export declare function previewVoiceServer(params: {
+  language: LanguageId;
+  voiceName: string;
+  voicePersonaHint?: string;
+  emotion: EmotionId;
+  pace: PaceId;
+  customStyle?: string;
+  isCustomVoice?: boolean;
+  signal?: AbortSignal;
+}): Promise<{
+  audioBase64: string;
+  previewText: string;
+}>;
+
+export declare function synthesizeSpeechServer(params: {
+  text: string;
+  language: LanguageId;
+  voiceName: string;
+  voicePersonaHint?: string;
+  emotion: EmotionId;
+  pace: PaceId;
+  style?: string;
+  mode: "single" | "dialogue";
+  isCustomVoice?: boolean;
+  speaker1Name?: string;
+  speaker2Name?: string;
+  speaker2VoiceName?: string;
+  speaker2VoicePersonaHint?: string;
+  speaker2Text?: string;
+  signal?: AbortSignal;
+}): Promise<{
+  audioBase64: string;
+  modelUsed: string;
+}>;

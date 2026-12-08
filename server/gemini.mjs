@@ -1,22 +1,11 @@
 import { GoogleGenAI, ThinkingLevel, Type } from "@google/genai";
-import type { EmotionId, LanguageId, PaceId } from "../src/data/studioPresets.ts";
 
 export const MAX_TOTAL_TRANSLATE_CHARS = 25000;
 export const MAX_TTS_CHUNK_CHARS = 4000;
 
-export type GeminiErrorCode = "MISSING_API_KEY" | "QUOTA_EXCEEDED" | "API_ERROR";
-
 export class GeminiServerError extends Error {
-  status: number;
-  code: GeminiErrorCode;
-  retryAfter?: string;
-
-  constructor(params: {
-    message: string;
-    status: number;
-    code: GeminiErrorCode;
-    retryAfter?: string;
-  }) {
+  /** @param {{ message: string; status: number; code: "MISSING_API_KEY" | "QUOTA_EXCEEDED" | "API_ERROR"; retryAfter?: string }} params */
+  constructor(params) {
     super(params.message);
     this.name = "GeminiServerError";
     this.status = params.status;
@@ -25,10 +14,7 @@ export class GeminiServerError extends Error {
   }
 }
 
-export const LANGUAGE_GUIDANCE: Record<
-  LanguageId,
-  { label: string; styleHint: string; needsTransliteration: boolean; previewText: string }
-> = {
+export const LANGUAGE_GUIDANCE = {
   arabic: {
     label: "Arabic (العربية الفصحى)",
     styleHint:
@@ -125,7 +111,7 @@ export const LANGUAGE_GUIDANCE: Record<
   },
 };
 
-const EMOTION_HINTS: Record<EmotionId, string> = {
+const EMOTION_HINTS = {
   touching:
     "Deeply moving, emotional, heartfelt documentary delivery with warm resonance and meaningful pauses",
   sad: "Melancholic, sorrowful, subdued and poignant tone conveying quiet grief and reflection",
@@ -138,7 +124,7 @@ const EMOTION_HINTS: Record<EmotionId, string> = {
   poetry: "Expressive, rhythmic literary and poetic recitation with graceful pauses",
 };
 
-const PACE_HINTS: Record<PaceId, string> = {
+const PACE_HINTS = {
   very_slow: "Speak very slowly and deliberately, giving weight to every phrase",
   slow: "Speak at a relaxed, measured, slightly slower documentary pace",
   normal: "Speak at a natural, balanced pace",
@@ -148,10 +134,10 @@ const PACE_HINTS: Record<PaceId, string> = {
 const ALLOWED_VOICES = new Set(["Kore", "Puck", "Charon", "Fenrir", "Zephyr"]);
 
 let cachedKey = "";
-let cachedAi: GoogleGenAI | null = null;
-let cachedTtsAi: GoogleGenAI | null = null;
+let cachedAi = null;
+let cachedTtsAi = null;
 
-function getServerClients(): { ai: GoogleGenAI; ttsAi: GoogleGenAI } {
+function getServerClients() {
   const apiKey = (process.env.GEMINI_API_KEY ?? "").trim();
   if (!apiKey) {
     throw new GeminiServerError({
@@ -185,39 +171,20 @@ function getServerClients(): { ai: GoogleGenAI; ttsAi: GoogleGenAI } {
   return { ai: cachedAi, ttsAi: cachedTtsAi };
 }
 
-interface ParsedApiError {
-  status: number;
-  message: string;
-  isQuotaError: boolean;
-  isDailyQuota: boolean;
-  retryAfterText?: string;
-}
-
-function extractErrorDetails(err: unknown): ParsedApiError {
+function extractErrorDetails(err) {
   let status = 500;
   let rawMessage = "Unexpected API error";
   let statusText = "";
 
   if (err && typeof err === "object") {
-    const anyErr = err as {
-      status?: number;
-      message?: string;
-      error?: { code?: number; message?: string; status?: string };
-    };
-    status = anyErr.status || anyErr.error?.code || 500;
-    rawMessage = anyErr.error?.message || anyErr.message || rawMessage;
-    statusText = anyErr.error?.status || "";
+    status = err.status || err.error?.code || 500;
+    rawMessage = err.error?.message || err.message || rawMessage;
+    statusText = err.error?.status || "";
   }
 
   if (typeof rawMessage === "string" && rawMessage.trim().startsWith("{")) {
     try {
-      const parsed = JSON.parse(rawMessage) as {
-        error?: {
-          code?: number;
-          message?: string;
-          status?: string;
-        };
-      };
+      const parsed = JSON.parse(rawMessage);
       if (parsed.error) {
         status = parsed.error.code || status;
         rawMessage = parsed.error.message || rawMessage;
@@ -248,7 +215,7 @@ function extractErrorDetails(err: unknown): ParsedApiError {
   };
 }
 
-function rethrowNormalizedError(err: unknown): never {
+function rethrowNormalizedError(err) {
   if (err instanceof DOMException && err.name === "AbortError") {
     throw err;
   }
@@ -264,12 +231,8 @@ function rethrowNormalizedError(err: unknown): never {
   });
 }
 
-async function withRetry<T>(
-  fn: () => Promise<T>,
-  signal?: AbortSignal,
-  maxAttempts = 2
-): Promise<T> {
-  let lastError: unknown;
+async function withRetry(fn, signal, maxAttempts = 2) {
+  let lastError;
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
     if (signal?.aborted) {
       throw new DOMException("Aborted", "AbortError");
@@ -293,15 +256,8 @@ async function withRetry<T>(
   throw lastError;
 }
 
-async function synthesizeSingleWithFallback(params: {
-  ttsAi: GoogleGenAI;
-  text: string;
-  style: string;
-  voiceName: string;
-  preferVoiceDesign?: boolean;
-  signal?: AbortSignal;
-}) {
-  const buildRequest = (model: string) =>
+async function synthesizeSingleWithFallback(params) {
+  const buildRequest = (model) =>
     params.ttsAi.models.generateContent({
       model,
       contents: [
@@ -351,10 +307,10 @@ async function synthesizeSingleWithFallback(params: {
   }
 }
 
-function splitForTranslation(text: string, maxChunkSize = 3500): string[] {
+function splitForTranslation(text, maxChunkSize = 3500) {
   if (text.length <= maxChunkSize) return [text];
   const paragraphs = text.split(/\n+/);
-  const chunks: string[] = [];
+  const chunks = [];
   let current = "";
 
   for (const para of paragraphs) {
@@ -390,15 +346,9 @@ function splitForTranslation(text: string, maxChunkSize = 3500): string[] {
   return chunks;
 }
 
-function buildCombinedStyle(params: {
-  language: LanguageId;
-  emotion?: EmotionId;
-  pace?: PaceId;
-  voicePersonaHint?: string;
-  customStyle?: string;
-}): string {
+function buildCombinedStyle(params) {
   const langInfo = LANGUAGE_GUIDANCE[params.language] ?? LANGUAGE_GUIDANCE.english;
-  const parts: string[] = [langInfo.styleHint];
+  const parts = [langInfo.styleHint];
 
   if (params.voicePersonaHint?.trim()) {
     parts.push(`Voice character: ${params.voicePersonaHint.trim().slice(0, 1500)}`);
@@ -416,36 +366,142 @@ function buildCombinedStyle(params: {
   return parts.join(". ");
 }
 
-export function normalizeLanguageId(value: unknown): LanguageId {
+export function normalizeLanguageId(value) {
   if (typeof value === "string" && value in LANGUAGE_GUIDANCE) {
-    return value as LanguageId;
+    return value;
   }
   return "english";
 }
 
-export function normalizeEmotionId(value: unknown): EmotionId {
+export function normalizeEmotionId(value) {
   if (typeof value === "string" && value in EMOTION_HINTS) {
-    return value as EmotionId;
+    return value;
   }
   return "touching";
 }
 
-export function normalizePaceId(value: unknown): PaceId {
+export function normalizePaceId(value) {
   if (typeof value === "string" && value in PACE_HINTS) {
-    return value as PaceId;
+    return value;
   }
   return "normal";
 }
 
-export async function translateTextServer(params: {
-  text: string;
-  targetLanguage: LanguageId;
-  signal?: AbortSignal;
-}): Promise<{
-  translatedText: string;
-  transliteration: string;
-  detectedSourceLanguage: string;
-}> {
+export function readOptionalString(value, maxLen) {
+  if (typeof value !== "string") return undefined;
+  return value.slice(0, maxLen);
+}
+
+export function sendJson(res, status, payload) {
+  if (res.headersSent || res.writableEnded) return;
+  res.statusCode = status;
+  res.setHeader("Content-Type", "application/json; charset=utf-8");
+  res.end(JSON.stringify(payload));
+}
+
+export function sendRouteError(res, err) {
+  if (res.headersSent || res.writableEnded) return;
+  if (err instanceof DOMException && err.name === "AbortError") {
+    sendJson(res, 499, { error: "Request aborted", code: "API_ERROR" });
+    return;
+  }
+  if (err instanceof GeminiServerError) {
+    sendJson(res, err.status, {
+      error: err.message,
+      code: err.code,
+      retryAfter: err.retryAfter,
+    });
+    return;
+  }
+  const message = err instanceof Error ? err.message : "Internal server error";
+  sendJson(res, 500, { error: message, code: "API_ERROR" });
+}
+
+export function createRequestAbortController(res) {
+  const controller = new AbortController();
+  res.on("close", () => {
+    if (!res.writableEnded) {
+      controller.abort();
+    }
+  });
+  return controller;
+}
+
+export async function readJsonBody(req, maxBytes = 1024 * 1024) {
+  if (req.body !== undefined) {
+    if (typeof req.body === "string") {
+      if (Buffer.byteLength(req.body, "utf8") > maxBytes) {
+        throw new GeminiServerError({
+          message: "Request payload too large.",
+          status: 413,
+          code: "API_ERROR",
+        });
+      }
+      try {
+        const parsed = JSON.parse(req.body || "{}");
+        return parsed && typeof parsed === "object" ? parsed : {};
+      } catch {
+        throw new GeminiServerError({
+          message: "Invalid JSON request body.",
+          status: 400,
+          code: "API_ERROR",
+        });
+      }
+    }
+    if (typeof req.body === "object" && req.body !== null) {
+      return req.body;
+    }
+    return {};
+  }
+
+  return await new Promise((resolve, reject) => {
+    const chunks = [];
+    let totalBytes = 0;
+
+    req.on("data", (chunk) => {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      totalBytes += buf.length;
+      if (totalBytes > maxBytes) {
+        reject(
+          new GeminiServerError({
+            message: "Request payload too large.",
+            status: 413,
+            code: "API_ERROR",
+          })
+        );
+        req.destroy();
+        return;
+      }
+      chunks.push(buf);
+    });
+
+    req.on("end", () => {
+      try {
+        const raw = Buffer.concat(chunks).toString("utf8").trim();
+        if (!raw) {
+          resolve({});
+          return;
+        }
+        const parsed = JSON.parse(raw);
+        resolve(parsed && typeof parsed === "object" ? parsed : {});
+      } catch {
+        reject(
+          new GeminiServerError({
+            message: "Invalid JSON request body.",
+            status: 400,
+            code: "API_ERROR",
+          })
+        );
+      }
+    });
+
+    req.on("error", (err) => {
+      reject(err);
+    });
+  });
+}
+
+export async function translateTextServer(params) {
   try {
     const { ai } = getServerClients();
     const cleaned = params.text.trim();
@@ -467,7 +523,7 @@ export async function translateTextServer(params: {
     const langInfo = LANGUAGE_GUIDANCE[params.targetLanguage] ?? LANGUAGE_GUIDANCE.english;
     const chunks = splitForTranslation(cleaned, 3500);
 
-    const translatedParts: string[] = [];
+    const translatedParts = [];
     let detectedLang = "";
     let firstTransliteration = "";
 
@@ -510,11 +566,7 @@ export async function translateTextServer(params: {
       );
 
       const raw = (response.text ?? "{}").trim();
-      const parsed = JSON.parse(raw) as {
-        translatedText: string;
-        transliteration: string;
-        detectedSourceLanguage: string;
-      };
+      const parsed = JSON.parse(raw);
 
       translatedParts.push(parsed.translatedText);
       if (i === 0) {
@@ -533,19 +585,7 @@ export async function translateTextServer(params: {
   }
 }
 
-export async function previewVoiceServer(params: {
-  language: LanguageId;
-  voiceName: string;
-  voicePersonaHint?: string;
-  emotion: EmotionId;
-  pace: PaceId;
-  customStyle?: string;
-  isCustomVoice?: boolean;
-  signal?: AbortSignal;
-}): Promise<{
-  audioBase64: string;
-  previewText: string;
-}> {
+export async function previewVoiceServer(params) {
   try {
     const { ttsAi } = getServerClients();
     const langInfo = LANGUAGE_GUIDANCE[params.language] ?? LANGUAGE_GUIDANCE.english;
@@ -587,26 +627,7 @@ export async function previewVoiceServer(params: {
   }
 }
 
-export async function synthesizeSpeechServer(params: {
-  text: string;
-  language: LanguageId;
-  voiceName: string;
-  voicePersonaHint?: string;
-  emotion: EmotionId;
-  pace: PaceId;
-  style?: string;
-  mode: "single" | "dialogue";
-  isCustomVoice?: boolean;
-  speaker1Name?: string;
-  speaker2Name?: string;
-  speaker2VoiceName?: string;
-  speaker2VoicePersonaHint?: string;
-  speaker2Text?: string;
-  signal?: AbortSignal;
-}): Promise<{
-  audioBase64: string;
-  modelUsed: string;
-}> {
+export async function synthesizeSpeechServer(params) {
   try {
     const { ttsAi } = getServerClients();
     const cleanedText = params.text.trim();
