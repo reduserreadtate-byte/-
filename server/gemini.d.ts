@@ -64,6 +64,20 @@ export declare function previewVoiceServer(params: {
   previewText: string;
 }>;
 
+export type PolishGoal = "pauses" | "documentary" | "diacritics";
+
+export declare function normalizePolishGoal(value: unknown): PolishGoal;
+
+export declare function polishScriptServer(params: {
+  text: string;
+  language: LanguageId;
+  emotion: EmotionId;
+  goal: PolishGoal;
+  signal?: AbortSignal;
+}): Promise<{
+  polishedText: string;
+}>;
+
 export declare function synthesizeSpeechServer(params: {
   text: string;
   language: LanguageId;

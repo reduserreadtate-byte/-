@@ -1,4 +1,4 @@
-import { GoogleGenAI, ThinkingLevel, Type } from "@google/genai";
+import { GoogleGenAI, Modality, ThinkingLevel, Type } from "@google/genai";
 
 export const MAX_TOTAL_TRANSLATE_CHARS = 25000;
 export const MAX_TTS_CHUNK_CHARS = 4000;
@@ -133,9 +133,49 @@ const PACE_HINTS = {
 
 const ALLOWED_VOICES = new Set(["Kore", "Puck", "Charon", "Fenrir", "Zephyr"]);
 
+const MAX_SERVER_AUDIO_CACHE = 30;
+const serverAudioCache = new Map();
+const modelQuotaCooldownUntil = new Map();
+
+function getCachedServerAudio(key) {
+  const existing = serverAudioCache.get(key);
+  if (!existing) return null;
+  serverAudioCache.delete(key);
+  serverAudioCache.set(key, existing);
+  return existing;
+}
+
+function setCachedServerAudio(key, value) {
+  if (serverAudioCache.has(key)) {
+    serverAudioCache.delete(key);
+  }
+  serverAudioCache.set(key, value);
+  while (serverAudioCache.size > MAX_SERVER_AUDIO_CACHE) {
+    const oldestKey = serverAudioCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    serverAudioCache.delete(oldestKey);
+  }
+}
+
+function isModelOnQuotaCooldown(modelName) {
+  const until = modelQuotaCooldownUntil.get(modelName) ?? 0;
+  if (!until) return false;
+  if (Date.now() >= until) {
+    modelQuotaCooldownUntil.delete(modelName);
+    return false;
+  }
+  return true;
+}
+
+function markModelQuotaCooldown(modelName, isDailyQuota) {
+  const durationMs = isDailyQuota ? 10 * 60 * 1000 : 45 * 1000;
+  modelQuotaCooldownUntil.set(modelName, Date.now() + durationMs);
+}
+
 let cachedKey = "";
 let cachedAi = null;
 let cachedTtsAi = null;
+let cachedLiveAi = null;
 
 function getServerClients() {
   const apiKey = (process.env.GEMINI_API_KEY ?? "").trim();
@@ -147,8 +187,10 @@ function getServerClients() {
     });
   }
 
-  if (apiKey !== cachedKey || !cachedAi || !cachedTtsAi) {
+  if (apiKey !== cachedKey || !cachedAi || !cachedTtsAi || !cachedLiveAi) {
     cachedKey = apiKey;
+    serverAudioCache.clear();
+    modelQuotaCooldownUntil.clear();
     cachedAi = new GoogleGenAI({
       apiKey,
       httpOptions: {
@@ -166,9 +208,88 @@ function getServerClients() {
         },
       },
     });
+    cachedLiveAi = new GoogleGenAI({
+      apiKey,
+      apiVersion: "v1beta",
+      httpOptions: {
+        headers: {
+          "User-Agent": "aistudio-build",
+        },
+      },
+    });
   }
 
-  return { ai: cachedAi, ttsAi: cachedTtsAi };
+  return { ai: cachedAi, ttsAi: cachedTtsAi, liveAi: cachedLiveAi };
+}
+
+function pcmBuffersToWavBase64(pcmBuffers, sampleRate = 24000, numChannels = 1, bitsPerSample = 16) {
+  const pcmData = Buffer.concat(pcmBuffers);
+  const blockAlign = (numChannels * bitsPerSample) / 8;
+  const byteRate = sampleRate * blockAlign;
+  const header = Buffer.alloc(44);
+  header.write("RIFF", 0, "ascii");
+  header.writeUInt32LE(36 + pcmData.length, 4);
+  header.write("WAVE", 8, "ascii");
+  header.write("fmt ", 12, "ascii");
+  header.writeUInt32LE(16, 16);
+  header.writeUInt16LE(1, 20);
+  header.writeUInt16LE(numChannels, 22);
+  header.writeUInt32LE(sampleRate, 24);
+  header.writeUInt32LE(byteRate, 28);
+  header.writeUInt16LE(blockAlign, 32);
+  header.writeUInt16LE(bitsPerSample, 34);
+  header.write("data", 36, "ascii");
+  header.writeUInt32LE(pcmData.length, 40);
+  return Buffer.concat([header, pcmData]).toString("base64");
+}
+
+function parseServerWavPcm(wavBase64) {
+  const buf = Buffer.from(wavBase64, "base64");
+  if (buf.length < 44 || buf.toString("ascii", 0, 4) !== "RIFF" || buf.toString("ascii", 8, 12) !== "WAVE") {
+    return { sampleRate: 24000, numChannels: 1, bitsPerSample: 16, pcm: buf.subarray(44) };
+  }
+  let sampleRate = 24000;
+  let numChannels = 1;
+  let bitsPerSample = 16;
+  let dataOffset = 44;
+  let dataSize = buf.length - 44;
+  let offset = 12;
+  while (offset + 8 <= buf.length) {
+    const id = buf.toString("ascii", offset, offset + 4);
+    const size = buf.readUInt32LE(offset + 4);
+    const payload = offset + 8;
+    if (id === "fmt " && payload + 16 <= buf.length) {
+      numChannels = buf.readUInt16LE(payload + 2);
+      sampleRate = buf.readUInt32LE(payload + 4);
+      bitsPerSample = buf.readUInt16LE(payload + 14);
+    } else if (id === "data") {
+      dataOffset = payload;
+      dataSize = Math.min(size, buf.length - payload);
+      break;
+    }
+    offset = payload + size + (size % 2);
+  }
+  return {
+    sampleRate,
+    numChannels,
+    bitsPerSample,
+    pcm: buf.subarray(dataOffset, dataOffset + dataSize),
+  };
+}
+
+function stitchServerWavBase64Pair(wavA, wavB, gapSec = 0.28) {
+  const parsedA = parseServerWavPcm(wavA);
+  const parsedB = parseServerWavPcm(wavB);
+  const bytesPerSample = Math.max(1, Math.floor(parsedA.bitsPerSample / 8));
+  const blockAlign = parsedA.numChannels * bytesPerSample;
+  const gapSamples = Math.max(0, Math.round(gapSec * parsedA.sampleRate));
+  const silenceBuf = Buffer.alloc(gapSamples * blockAlign);
+  return pcmBuffersToWavBase64(
+    [parsedA.pcm, silenceBuf, parsedB.pcm],
+    parsedA.sampleRate,
+    parsedA.numChannels,
+    parsedA.bitsPerSample
+  );
 }
 
 function extractErrorDetails(err) {
@@ -256,6 +377,144 @@ async function withRetry(fn, signal, maxAttempts = 2) {
   throw lastError;
 }
 
+async function synthesizeWithLiveFallback(params) {
+  if (params.signal?.aborted) {
+    throw new DOMException("Aborted", "AbortError");
+  }
+
+  const pcmChunks = [];
+  let session = null;
+  let settled = false;
+
+  await new Promise((resolve, reject) => {
+    const cleanup = () => {
+      clearTimeout(timeoutId);
+      params.signal?.removeEventListener("abort", onAbort);
+      try {
+        session?.close();
+      } catch {
+        // Ignore close errors
+      }
+    };
+
+    const finishSuccess = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve();
+    };
+
+    const finishError = (err) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(err);
+    };
+
+    const onAbort = () => {
+      finishError(new DOMException("Aborted", "AbortError"));
+    };
+
+    params.signal?.addEventListener("abort", onAbort, { once: true });
+
+    const timeoutId = setTimeout(() => {
+      if (pcmChunks.length > 0) {
+        finishSuccess();
+      } else {
+        finishError(
+          new GeminiServerError({
+            message: "Live audio synthesis timed out.",
+            status: 504,
+            code: "API_ERROR",
+          })
+        );
+      }
+    }, 45000);
+
+    params.liveAi.live
+      .connect({
+        model: "gemini-4-live",
+        config: {
+          responseModalities: [Modality.AUDIO],
+          speechConfig: {
+            voiceConfig: {
+              prebuiltVoiceConfig: { voiceName: params.voiceName },
+            },
+          },
+          systemInstruction: `You are a verbatim text-to-speech narrator. Read ONLY the exact user message aloud once in its original language, following this vocal direction: ${params.style}. Do not add greetings, commentary, answers, or extra words. Perform cues like <breath>, <laugh>, or <gasp> naturally without speaking the tag names.`,
+        },
+        callbacks: {
+          onmessage: (message) => {
+            for (const part of message.serverContent?.modelTurn?.parts ?? []) {
+              if (part.inlineData?.data) {
+                pcmChunks.push(Buffer.from(part.inlineData.data, "base64"));
+              }
+            }
+            if (message.serverContent?.turnComplete) {
+              if (pcmChunks.length > 0) {
+                finishSuccess();
+              } else {
+                finishError(
+                  new GeminiServerError({
+                    message: "No audio data was returned by gemini-4-live.",
+                    status: 502,
+                    code: "API_ERROR",
+                  })
+                );
+              }
+            }
+          },
+          onerror: (event) => {
+            const msg =
+              event?.message ||
+              event?.error?.message ||
+              "Live speech session failed.";
+            finishError(new Error(msg));
+          },
+          onclose: (event) => {
+            if (pcmChunks.length > 0) {
+              finishSuccess();
+              return;
+            }
+            const reason = event?.reason || "Live speech connection closed without audio.";
+            finishError(new Error(reason));
+          },
+        },
+      })
+      .then((connectedSession) => {
+        if (settled) {
+          try {
+            connectedSession?.close();
+          } catch {
+            // Ignore
+          }
+          return;
+        }
+        session = connectedSession;
+        session.sendClientContent({
+          turns: [{ role: "user", parts: [{ text: params.text }] }],
+          turnComplete: true,
+        });
+      })
+      .catch((err) => {
+        finishError(err);
+      });
+  });
+
+  if (pcmChunks.length === 0) {
+    throw new GeminiServerError({
+      message: "No audio data was returned by gemini-4-live.",
+      status: 502,
+      code: "API_ERROR",
+    });
+  }
+
+  return {
+    audioBase64: pcmBuffersToWavBase64(pcmChunks, 24000, 1, 16),
+    modelUsed: "gemini-4-live",
+  };
+}
+
 async function synthesizeSingleWithFallback(params) {
   const buildRequest = (model) =>
     params.ttsAi.models.generateContent({
@@ -284,27 +543,62 @@ async function synthesizeSingleWithFallback(params) {
       },
     });
 
-  const primaryModel = params.preferVoiceDesign
-    ? "gemini-3.8-flash-tts"
-    : "gemini-3.8-flash-lite-tts";
-  const fallbackModel = params.preferVoiceDesign
-    ? "gemini-3.8-flash-lite-tts"
-    : "gemini-3.8-flash-tts";
+  const baseCandidates = params.preferVoiceDesign
+    ? ["gemini-3.8-flash-tts", "gemini-3.8-flash-lite-tts", "gemini-4-live"]
+    : ["gemini-3.8-flash-lite-tts", "gemini-3.8-flash-tts", "gemini-4-live"];
 
-  try {
-    const response = await withRetry(() => buildRequest(primaryModel), params.signal);
-    return { response, modelUsed: primaryModel };
-  } catch (err) {
-    if (params.signal?.aborted || (err instanceof DOMException && err.name === "AbortError")) {
-      throw new DOMException("Aborted", "AbortError");
+  const activeCandidates = baseCandidates.filter((m) => !isModelOnQuotaCooldown(m));
+  const candidates = activeCandidates.length > 0 ? activeCandidates : baseCandidates;
+
+  let lastError = null;
+  let lastQuotaError = null;
+  for (let i = 0; i < candidates.length; i++) {
+    const model = candidates[i];
+    try {
+      if (model === "gemini-4-live") {
+        return await synthesizeWithLiveFallback({
+          liveAi: params.liveAi,
+          text: params.text,
+          style: params.style,
+          voiceName: params.voiceName,
+          signal: params.signal,
+        });
+      }
+
+      const response = await withRetry(() => buildRequest(model), params.signal);
+      const audioBase64 = response.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
+      if (!audioBase64) {
+        throw new GeminiServerError({
+          message: "No audio data was returned by the speech synthesis model.",
+          status: 502,
+          code: "API_ERROR",
+        });
+      }
+      return { audioBase64, modelUsed: model };
+    } catch (err) {
+      if (params.signal?.aborted || (err instanceof DOMException && err.name === "AbortError")) {
+        throw new DOMException("Aborted", "AbortError");
+      }
+      lastError = err;
+      const parsed = extractErrorDetails(err);
+      if (parsed.isQuotaError) {
+        lastQuotaError = err;
+        markModelQuotaCooldown(model, parsed.isDailyQuota);
+      }
+      const hasNext = i < candidates.length - 1;
+      if (!hasNext) {
+        if (lastQuotaError && !parsed.isQuotaError && parsed.status >= 500) {
+          throw lastQuotaError;
+        }
+        throw err;
+      }
+      if (!parsed.isQuotaError && parsed.status < 500) {
+        throw err;
+      }
     }
-    const parsed = extractErrorDetails(err);
-    if (parsed.isQuotaError) {
-      const fallbackResponse = await buildRequest(fallbackModel);
-      return { response: fallbackResponse, modelUsed: fallbackModel };
-    }
-    throw err;
   }
+
+  throw lastQuotaError || lastError;
 }
 
 function splitForTranslation(text, maxChunkSize = 3500) {
@@ -587,7 +881,7 @@ export async function translateTextServer(params) {
 
 export async function previewVoiceServer(params) {
   try {
-    const { ttsAi } = getServerClients();
+    const { ttsAi, liveAi } = getServerClients();
     const langInfo = LANGUAGE_GUIDANCE[params.language] ?? LANGUAGE_GUIDANCE.english;
     const safeVoice = ALLOWED_VOICES.has(params.voiceName) ? params.voiceName : "Kore";
     const combinedStyle = buildCombinedStyle({
@@ -598,8 +892,24 @@ export async function previewVoiceServer(params) {
       customStyle: params.customStyle,
     });
 
-    const { response } = await synthesizeSingleWithFallback({
+    const cacheKey = JSON.stringify([
+      "preview",
+      params.language,
+      safeVoice,
+      combinedStyle,
+      Boolean(params.isCustomVoice),
+    ]);
+    const cached = getCachedServerAudio(cacheKey);
+    if (cached) {
+      return {
+        audioBase64: cached.audioBase64,
+        previewText: langInfo.previewText,
+      };
+    }
+
+    const { audioBase64 } = await synthesizeSingleWithFallback({
       ttsAi,
+      liveAi,
       text: langInfo.previewText,
       style: combinedStyle,
       voiceName: safeVoice,
@@ -607,19 +917,10 @@ export async function previewVoiceServer(params) {
       signal: params.signal,
     });
 
-    const base64Audio =
-      response.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
-
-    if (!base64Audio) {
-      throw new GeminiServerError({
-        message: "No preview audio was returned by the speech synthesis model.",
-        status: 502,
-        code: "API_ERROR",
-      });
-    }
+    setCachedServerAudio(cacheKey, { audioBase64, modelUsed: "preview" });
 
     return {
-      audioBase64: base64Audio,
+      audioBase64,
       previewText: langInfo.previewText,
     };
   } catch (err) {
@@ -629,7 +930,7 @@ export async function previewVoiceServer(params) {
 
 export async function synthesizeSpeechServer(params) {
   try {
-    const { ttsAi } = getServerClients();
+    const { ttsAi, liveAi } = getServerClients();
     const cleanedText = params.text.trim();
     if (!cleanedText) {
       throw new GeminiServerError({
@@ -688,76 +989,144 @@ export async function synthesizeSpeechServer(params) {
       const s1 = (params.speaker1Name ?? "").trim().slice(0, 60) || "Speaker 1";
       const s2 = (params.speaker2Name ?? "").trim().slice(0, 60) || "Speaker 2";
 
-      const response = await withRetry(
-        () =>
-          ttsAi.models.generateContent({
-            model: "gemini-3.8-flash-tts",
-            contents: [
-              {
-                role: "user",
-                parts: [
-                  {
-                    text: `${s1}: ${cleanedText}`,
-                    speechMetadata: {
-                      speaker: s1,
-                      style: combinedStyle1,
-                    },
-                  },
-                  {
-                    text: `${s2}: ${cleanedText2}`,
-                    speechMetadata: {
-                      speaker: s2,
-                      style: combinedStyle2,
-                    },
-                  },
-                ],
-              },
-            ],
-            config: {
-              abortSignal: params.signal,
-              responseModalities: ["AUDIO"],
-              speechConfig: {
-                multiSpeakerVoiceConfig: {
-                  speakerVoiceConfigs: [
-                    {
-                      speaker: s1,
-                      voiceConfig: {
-                        prebuiltVoiceConfig: { voiceName: safeVoice1 },
-                      },
-                    },
-                    {
-                      speaker: s2,
-                      voiceConfig: {
-                        prebuiltVoiceConfig: { voiceName: safeVoice2 },
-                      },
-                    },
-                  ],
-                },
-              },
-            },
-          }),
-        params.signal
-      );
-
-      const base64Audio =
-        response.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
-
-      if (!base64Audio) {
-        throw new GeminiServerError({
-          message: "No audio data was returned by the speech synthesis model.",
-          status: 502,
-          code: "API_ERROR",
-        });
+      const dialogueCacheKey = JSON.stringify([
+        "dialogue",
+        cleanedText,
+        cleanedText2,
+        safeVoice1,
+        safeVoice2,
+        s1,
+        s2,
+        combinedStyle1,
+        combinedStyle2,
+      ]);
+      const cachedDialogue = getCachedServerAudio(dialogueCacheKey);
+      if (cachedDialogue) {
+        return cachedDialogue;
       }
 
-      return {
-        audioBase64: base64Audio,
-        modelUsed: "gemini-3.8-flash-tts",
-      };
+      const tryMultiSpeaker = !isModelOnQuotaCooldown("gemini-3.8-flash-tts");
+      if (tryMultiSpeaker) {
+        try {
+          const response = await withRetry(
+            () =>
+              ttsAi.models.generateContent({
+                model: "gemini-3.8-flash-tts",
+                contents: [
+                  {
+                    role: "user",
+                    parts: [
+                      {
+                        text: `${s1}: ${cleanedText}`,
+                        speechMetadata: {
+                          speaker: s1,
+                          style: combinedStyle1,
+                        },
+                      },
+                      {
+                        text: `${s2}: ${cleanedText2}`,
+                        speechMetadata: {
+                          speaker: s2,
+                          style: combinedStyle2,
+                        },
+                      },
+                    ],
+                  },
+                ],
+                config: {
+                  abortSignal: params.signal,
+                  responseModalities: ["AUDIO"],
+                  speechConfig: {
+                    multiSpeakerVoiceConfig: {
+                      speakerVoiceConfigs: [
+                        {
+                          speaker: s1,
+                          voiceConfig: {
+                            prebuiltVoiceConfig: { voiceName: safeVoice1 },
+                          },
+                        },
+                        {
+                          speaker: s2,
+                          voiceConfig: {
+                            prebuiltVoiceConfig: { voiceName: safeVoice2 },
+                          },
+                        },
+                      ],
+                    },
+                  },
+                },
+              }),
+            params.signal
+          );
+
+          const base64Audio =
+            response.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
+
+          if (!base64Audio) {
+            throw new GeminiServerError({
+              message: "No audio data was returned by the speech synthesis model.",
+              status: 502,
+              code: "API_ERROR",
+            });
+          }
+
+          const out = { audioBase64: base64Audio, modelUsed: "gemini-3.8-flash-tts" };
+          setCachedServerAudio(dialogueCacheKey, out);
+          return out;
+        } catch (err) {
+          if (params.signal?.aborted || (err instanceof DOMException && err.name === "AbortError")) {
+            throw new DOMException("Aborted", "AbortError");
+          }
+          const parsed = extractErrorDetails(err);
+          if (parsed.isQuotaError) {
+            markModelQuotaCooldown("gemini-3.8-flash-tts", parsed.isDailyQuota);
+          } else if (parsed.status < 500) {
+            throw err;
+          }
+        }
+      }
+
+      // Sequential fallback when gemini-3.8-flash-tts multi-speaker hits quota
+      const part1 = await synthesizeSingleWithFallback({
+        ttsAi,
+        liveAi,
+        text: cleanedText,
+        style: combinedStyle1,
+        voiceName: safeVoice1,
+        preferVoiceDesign: false,
+        signal: params.signal,
+      });
+      const part2 = await synthesizeSingleWithFallback({
+        ttsAi,
+        liveAi,
+        text: cleanedText2,
+        style: combinedStyle2,
+        voiceName: safeVoice2,
+        preferVoiceDesign: false,
+        signal: params.signal,
+      });
+
+      const stitched = stitchServerWavBase64Pair(part1.audioBase64, part2.audioBase64, 0.28);
+      const out = { audioBase64: stitched, modelUsed: part2.modelUsed };
+      setCachedServerAudio(dialogueCacheKey, out);
+      return out;
     }
 
-    const { response, modelUsed } = await synthesizeSingleWithFallback({
+    const singleCacheKey = JSON.stringify([
+      "single",
+      cleanedText,
+      safeVoice1,
+      combinedStyle1,
+      Boolean(params.isCustomVoice),
+    ]);
+    const cachedSingle = getCachedServerAudio(singleCacheKey);
+    if (cachedSingle) {
+      return cachedSingle;
+    }
+
+    const { audioBase64, modelUsed } = await synthesizeSingleWithFallback({
       ttsAi,
+      liveAi,
       text: cleanedText,
       style: combinedStyle1,
       voiceName: safeVoice1,
@@ -765,20 +1134,95 @@ export async function synthesizeSpeechServer(params) {
       signal: params.signal,
     });
 
-    const base64Audio =
-      response.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
+    const out = { audioBase64, modelUsed };
+    setCachedServerAudio(singleCacheKey, out);
+    return out;
+  } catch (err) {
+    rethrowNormalizedError(err);
+  }
+}
 
-    if (!base64Audio) {
+const POLISH_GOAL_INSTRUCTIONS = {
+  pauses:
+    "Keep the exact wording and language intact, and insert natural dramatic timing markers like [pause:0.5s], [pause:1s], [pause:2s] and occasional <breath> cues between key clauses or dramatic turns so a voice actor reads it with cinematic rhythm. Do not over-stuff markers—use them only where natural.",
+  documentary:
+    "Refine and elevate the phrasing into smooth, vivid, broadcast-ready voice-over prose in the target language matching the requested emotional tone. Preserve any existing [pause:Xs] or <breath> markers in appropriate places, or add gentle [pause:1s] markers at key transitions.",
+  diacritics:
+    "Preserve the exact words and structure, and improve pronunciation clarity by adding helpful vocalization/diacritics (such as natural Arabic Tashkeel / harakat on ambiguous words, or crisp punctuation phrasing for other languages) while preserving all [pause:Xs] and <breath> markers verbatim.",
+};
+
+export function normalizePolishGoal(value) {
+  if (typeof value === "string" && value in POLISH_GOAL_INSTRUCTIONS) {
+    return value;
+  }
+  return "pauses";
+}
+
+export async function polishScriptServer(params) {
+  try {
+    const { ai } = getServerClients();
+    const cleaned = params.text.trim();
+    if (!cleaned) {
       throw new GeminiServerError({
-        message: "No audio data was returned by the speech synthesis model.",
-        status: 502,
+        message: "Please enter script text first.",
+        status: 400,
+        code: "API_ERROR",
+      });
+    }
+    if (cleaned.length > MAX_TOTAL_TRANSLATE_CHARS) {
+      throw new GeminiServerError({
+        message: `Text exceeds the ${MAX_TOTAL_TRANSLATE_CHARS.toLocaleString()} character limit.`,
+        status: 400,
         code: "API_ERROR",
       });
     }
 
+    const langInfo = LANGUAGE_GUIDANCE[params.language] ?? LANGUAGE_GUIDANCE.english;
+    const emotionHint = EMOTION_HINTS[params.emotion] ?? EMOTION_HINTS.documentary;
+    const goalInstruction =
+      POLISH_GOAL_INSTRUCTIONS[params.goal] ?? POLISH_GOAL_INSTRUCTIONS.pauses;
+
+    const chunks = splitForTranslation(cleaned, 3500);
+    const polishedParts = [];
+
+    for (const chunkText of chunks) {
+      const response = await withRetry(
+        () =>
+          ai.models.generateContent({
+            model: "gemini-4-hydrogen",
+            contents: `You are an expert broadcast voice-over script director for ${langInfo.label}.
+Target vocal emotion: ${emotionHint}.
+Task: ${goalInstruction}
+
+Return ONLY a JSON object with "polishedText" containing the ready-to-read script chunk.\n\nScript:\n${chunkText}`,
+            config: {
+              abortSignal: params.signal,
+              thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+              responseMimeType: "application/json",
+              responseSchema: {
+                type: Type.OBJECT,
+                properties: {
+                  polishedText: {
+                    type: Type.STRING,
+                    description: "Polished voice-over script preserving any pause or cue tokens.",
+                  },
+                },
+                required: ["polishedText"],
+              },
+            },
+          }),
+        params.signal
+      );
+
+      const raw = (response.text ?? "{}").trim();
+      const parsed = JSON.parse(raw);
+      if (parsed.polishedText) {
+        polishedParts.push(parsed.polishedText);
+      }
+    }
+
     return {
-      audioBase64: base64Audio,
-      modelUsed,
+      polishedText: polishedParts.join("\n\n") || cleaned,
     };
   } catch (err) {
     rethrowNormalizedError(err);

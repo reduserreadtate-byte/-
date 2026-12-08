@@ -1,4 +1,4 @@
-import type { BuiltInMusicId } from "../data/studioPresets";
+import type { AcousticSpaceId, BuiltInMusicId } from "../data/studioPresets";
 import {
   base64ToUint8Array,
   encodeAudioBufferToWavBase64,
@@ -280,18 +280,50 @@ function applyAutoDuckingEnvelope(
   gainParam.linearRampToValueAtTime(0.0001, totalDurationSec);
 }
 
+function createImpulseBuffer(
+  context: BaseAudioContext,
+  durationSec: number,
+  decay: number
+): AudioBuffer {
+  const sampleRate = context.sampleRate;
+  const length = Math.max(1, Math.floor(sampleRate * durationSec));
+  const impulse = context.createBuffer(2, length, sampleRate);
+  let seed = 1337;
+  const nextRand = () => {
+    seed = (seed * 16807) % 2147483647;
+    return (seed / 2147483647) * 2 - 1;
+  };
+
+  for (let ch = 0; ch < 2; ch++) {
+    const data = impulse.getChannelData(ch);
+    for (let i = 0; i < length; i++) {
+      const t = i / length;
+      const env = Math.pow(1 - t, decay);
+      // Skip initial 12ms pre-delay for cleaner vocal clarity
+      data[i] = i < sampleRate * 0.012 ? 0 : nextRand() * env;
+    }
+  }
+  return impulse;
+}
+
 export async function mixVoiceWithBackgroundMusic(params: {
   voiceBase64: string;
   musicId: BuiltInMusicId;
   customMusicBuffer?: AudioBuffer | null;
   musicVolumePercent: number;
+  musicIntroSec?: number;
   autoDucking?: boolean;
+  voiceMastering?: boolean;
+  acousticSpace?: AcousticSpaceId;
 }): Promise<string> {
-  if (params.musicId === "none" || params.musicVolumePercent <= 0) {
-    return params.voiceBase64;
-  }
+  const hasMusic =
+    params.musicId !== "none" &&
+    params.musicVolumePercent > 0 &&
+    (params.musicId !== "custom" || Boolean(params.customMusicBuffer));
+  const useMastering = Boolean(params.voiceMastering);
+  const space: AcousticSpaceId = params.acousticSpace ?? "dry";
 
-  if (params.musicId === "custom" && !params.customMusicBuffer) {
+  if (!hasMusic && !useMastering && space === "dry") {
     return params.voiceBase64;
   }
 
@@ -307,68 +339,149 @@ export async function mixVoiceWithBackgroundMusic(params: {
   }
 
   const sampleRate = voiceBuffer.sampleRate;
-  const voiceStartOffsetSec = 0.2;
-  const outroTailSec = 1.6;
+  const requestedLeadIn = Number.isFinite(params.musicIntroSec)
+    ? Math.max(0, Math.min(5, params.musicIntroSec ?? 0))
+    : 0;
+  const voiceStartOffsetSec = hasMusic
+    ? Math.max(0.2, requestedLeadIn)
+    : 0.03;
+  const outroTailSec = hasMusic
+    ? 1.6
+    : space === "hall"
+    ? 1.0
+    : space === "studio"
+    ? 0.45
+    : 0.1;
   const totalDurationSec = voiceStartOffsetSec + voiceBuffer.duration + outroTailSec;
   const totalFrames = Math.ceil(totalDurationSec * sampleRate);
 
   const offline = new OfflineAudioContext(2, totalFrames, sampleRate);
 
+  const limiter = offline.createDynamicsCompressor();
+  limiter.threshold.value = -2;
+  limiter.knee.value = 3;
+  limiter.ratio.value = 12;
+  limiter.attack.value = 0.002;
+  limiter.release.value = 0.08;
+  limiter.connect(offline.destination);
+
   const voiceSrc = offline.createBufferSource();
   voiceSrc.buffer = voiceBuffer;
-  const voiceGain = offline.createGain();
-  voiceGain.gain.value = 1.0;
-  voiceSrc.connect(voiceGain);
-  voiceGain.connect(offline.destination);
+
+  let voiceHead: AudioNode = voiceSrc;
+
+  if (useMastering) {
+    const highpass = offline.createBiquadFilter();
+    highpass.type = "highpass";
+    highpass.frequency.value = 85;
+    highpass.Q.value = 0.7;
+
+    const warmth = offline.createBiquadFilter();
+    warmth.type = "lowshelf";
+    warmth.frequency.value = 210;
+    warmth.gain.value = 1.4;
+
+    const presence = offline.createBiquadFilter();
+    presence.type = "peaking";
+    presence.frequency.value = 3100;
+    presence.Q.value = 1.0;
+    presence.gain.value = 2.4;
+
+    const compressor = offline.createDynamicsCompressor();
+    compressor.threshold.value = -19;
+    compressor.knee.value = 10;
+    compressor.ratio.value = 3.2;
+    compressor.attack.value = 0.008;
+    compressor.release.value = 0.16;
+
+    const makeup = offline.createGain();
+    makeup.gain.value = 1.2;
+
+    voiceHead.connect(highpass);
+    highpass.connect(warmth);
+    warmth.connect(presence);
+    presence.connect(compressor);
+    compressor.connect(makeup);
+    voiceHead = makeup;
+  }
+
+  const dryVoiceGain = offline.createGain();
+  dryVoiceGain.gain.value = 1.0;
+  voiceHead.connect(dryVoiceGain);
+  dryVoiceGain.connect(limiter);
+
+  if (space !== "dry") {
+    const convolver = offline.createConvolver();
+    convolver.buffer = createImpulseBuffer(
+      offline,
+      space === "hall" ? 1.25 : 0.42,
+      space === "hall" ? 2.6 : 3.6
+    );
+
+    const reverbTone = offline.createBiquadFilter();
+    reverbTone.type = "lowpass";
+    reverbTone.frequency.value = space === "hall" ? 2800 : 3600;
+
+    const wetGain = offline.createGain();
+    wetGain.gain.value = space === "hall" ? 0.22 : 0.13;
+
+    voiceHead.connect(convolver);
+    convolver.connect(reverbTone);
+    reverbTone.connect(wetGain);
+    wetGain.connect(limiter);
+  }
+
   voiceSrc.start(voiceStartOffsetSec);
 
-  let musicBuffer: AudioBuffer;
-  if (params.musicId === "custom" && params.customMusicBuffer) {
-    musicBuffer = params.customMusicBuffer;
-  } else {
-    musicBuffer = await renderBuiltInMusicBuffer(
-      params.musicId as Exclude<BuiltInMusicId, "none" | "custom">,
-      totalDurationSec,
-      sampleRate
+  if (hasMusic) {
+    let musicBuffer: AudioBuffer;
+    if (params.musicId === "custom" && params.customMusicBuffer) {
+      musicBuffer = params.customMusicBuffer;
+    } else {
+      musicBuffer = await renderBuiltInMusicBuffer(
+        params.musicId as Exclude<BuiltInMusicId, "none" | "custom">,
+        totalDurationSec,
+        sampleRate
+      );
+    }
+
+    const musicSrc = offline.createBufferSource();
+    musicSrc.buffer = musicBuffer;
+    musicSrc.loop = true;
+
+    const musicGain = offline.createGain();
+    const targetGain = Math.max(
+      0,
+      Math.min(1, (params.musicVolumePercent / 100) * 0.55)
     );
+
+    if (params.autoDucking !== false) {
+      applyAutoDuckingEnvelope(
+        musicGain.gain,
+        voiceBuffer,
+        voiceStartOffsetSec,
+        totalDurationSec,
+        targetGain,
+        outroTailSec
+      );
+    } else {
+      musicGain.gain.setValueAtTime(0.0001, 0);
+      musicGain.gain.linearRampToValueAtTime(
+        targetGain,
+        Math.min(0.9, totalDurationSec * 0.25)
+      );
+      musicGain.gain.setValueAtTime(
+        targetGain,
+        Math.max(0.95, totalDurationSec - outroTailSec)
+      );
+      musicGain.gain.linearRampToValueAtTime(0.0001, totalDurationSec);
+    }
+
+    musicSrc.connect(musicGain);
+    musicGain.connect(limiter);
+    musicSrc.start(0);
+    musicSrc.stop(totalDurationSec);
   }
-
-  const musicSrc = offline.createBufferSource();
-  musicSrc.buffer = musicBuffer;
-  musicSrc.loop = true;
-
-  const musicGain = offline.createGain();
-  const targetGain = Math.max(
-    0,
-    Math.min(1, (params.musicVolumePercent / 100) * 0.55)
-  );
-
-  if (params.autoDucking !== false) {
-    applyAutoDuckingEnvelope(
-      musicGain.gain,
-      voiceBuffer,
-      voiceStartOffsetSec,
-      totalDurationSec,
-      targetGain,
-      outroTailSec
-    );
-  } else {
-    musicGain.gain.setValueAtTime(0.0001, 0);
-    musicGain.gain.linearRampToValueAtTime(
-      targetGain,
-      Math.min(0.9, totalDurationSec * 0.25)
-    );
-    musicGain.gain.setValueAtTime(
-      targetGain,
-      Math.max(0.95, totalDurationSec - outroTailSec)
-    );
-    musicGain.gain.linearRampToValueAtTime(0.0001, totalDurationSec);
-  }
-
-  musicSrc.connect(musicGain);
-  musicGain.connect(offline.destination);
-  musicSrc.start(0);
-  musicSrc.stop(totalDurationSec);
 
   const mixedBuffer = await offline.startRendering();
   return encodeAudioBufferToWavBase64(mixedBuffer);

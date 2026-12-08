@@ -1,4 +1,8 @@
-import type { CustomVoiceSpec } from "../data/studioPresets";
+import type {
+  AcousticSpaceId,
+  CustomVoiceSpec,
+  PronunciationRule,
+} from "../data/studioPresets";
 
 export interface StudioSettings {
   theme: "dark" | "light";
@@ -7,6 +11,8 @@ export interface StudioSettings {
   mode: "single" | "dialogue";
   voicePersonaId: string;
   speaker2PersonaId: string;
+  speaker1Name?: string;
+  speaker2Name?: string;
   emotionId: string;
   paceId: string;
   customStyle: string;
@@ -15,7 +21,10 @@ export interface StudioSettings {
   translationEnabled: boolean;
   musicId: string;
   musicVolume: number;
+  musicIntroSec?: number;
   autoDucking: boolean;
+  voiceMastering: boolean;
+  acousticSpace: AcousticSpaceId;
 }
 
 export interface StoredHistoryClip {
@@ -37,12 +46,43 @@ export interface StoredHistoryClip {
 
 const SETTINGS_KEY = "sada-studio-settings-v1";
 const CUSTOM_VOICES_KEY = "sada-custom-voices-v1";
+const PRONUNCIATION_KEY = "sada-pronunciation-rules-v1";
 const THEME_KEY = "sada-theme";
 const DB_NAME = "sada-studio-db";
-const DB_VERSION = 2;
+const DB_VERSION = 3;
 const STORE_NAME = "clips";
 const PREVIEW_STORE = "previews";
+const SEGMENT_STORE = "segments";
 const MAX_STORED_CLIPS = 20;
+const MAX_CACHED_SEGMENTS = 60;
+
+export function loadPronunciationRules(): PronunciationRule[] {
+  try {
+    const raw = localStorage.getItem(PRONUNCIATION_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(
+      (item): item is PronunciationRule =>
+        Boolean(
+          item &&
+            typeof item.id === "string" &&
+            typeof item.term === "string" &&
+            typeof item.spokenAs === "string"
+        )
+    );
+  } catch {
+    return [];
+  }
+}
+
+export function savePronunciationRules(rules: PronunciationRule[]): void {
+  try {
+    localStorage.setItem(PRONUNCIATION_KEY, JSON.stringify(rules));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
 
 export function loadCustomVoices(): CustomVoiceSpec[] {
   try {
@@ -105,6 +145,9 @@ function openClipsDb(): Promise<IDBDatabase> {
       if (!db.objectStoreNames.contains(PREVIEW_STORE)) {
         db.createObjectStore(PREVIEW_STORE, { keyPath: "key" });
       }
+      if (!db.objectStoreNames.contains(SEGMENT_STORE)) {
+        db.createObjectStore(SEGMENT_STORE, { keyPath: "key" });
+      }
     };
     request.onsuccess = () => resolve(request.result);
     request.onerror = () => reject(request.error ?? new Error("IndexedDB open failed"));
@@ -134,6 +177,58 @@ export async function saveCachedPreview(key: string, audioBase64: string): Promi
     await new Promise<void>((resolve) => {
       const tx = db.transaction(PREVIEW_STORE, "readwrite");
       tx.objectStore(PREVIEW_STORE).put({ key, audioBase64 });
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    });
+  } catch {
+    // Ignore cache write failures
+  }
+}
+
+export async function loadCachedSpeechSegment(key: string): Promise<string | null> {
+  try {
+    const db = await openClipsDb();
+    return await new Promise((resolve) => {
+      const tx = db.transaction(SEGMENT_STORE, "readonly");
+      const req = tx.objectStore(SEGMENT_STORE).get(key);
+      req.onsuccess = () => {
+        const res = req.result as
+          | { key: string; audioBase64: string; updatedAt?: number }
+          | undefined;
+        resolve(res?.audioBase64 ?? null);
+      };
+      req.onerror = () => resolve(null);
+    });
+  } catch {
+    return null;
+  }
+}
+
+export async function saveCachedSpeechSegment(
+  key: string,
+  audioBase64: string
+): Promise<void> {
+  try {
+    const db = await openClipsDb();
+    await new Promise<void>((resolve) => {
+      const tx = db.transaction(SEGMENT_STORE, "readwrite");
+      const store = tx.objectStore(SEGMENT_STORE);
+      store.put({ key, audioBase64, updatedAt: Date.now() });
+
+      const allReq = store.getAll();
+      allReq.onsuccess = () => {
+        const entries =
+          (allReq.result as Array<{ key: string; updatedAt?: number }>) ?? [];
+        if (entries.length > MAX_CACHED_SEGMENTS) {
+          entries.sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0));
+          for (const old of entries.slice(MAX_CACHED_SEGMENTS)) {
+            if (old.key !== key) {
+              store.delete(old.key);
+            }
+          }
+        }
+      };
+
       tx.oncomplete = () => resolve();
       tx.onerror = () => resolve();
     });

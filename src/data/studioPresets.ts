@@ -24,6 +24,7 @@ export type EmotionId =
   | "poetry";
 export type PaceId = "very_slow" | "slow" | "normal" | "fast";
 export type BuiltInMusicId = "none" | "sad" | "touching" | "documentary" | "calm" | "custom";
+export type AcousticSpaceId = "dry" | "studio" | "hall";
 
 export interface LanguageOption {
   id: LanguageId;
@@ -106,6 +107,27 @@ export interface SamplePhrase {
   speaker2Text?: string;
 }
 
+export interface PronunciationRule {
+  id: string;
+  term: string;
+  spokenAs: string;
+  enabled: boolean;
+}
+
+export function applyPronunciationRules(
+  text: string,
+  rules: PronunciationRule[]
+): string {
+  let result = text;
+  for (const rule of rules) {
+    if (!rule.enabled) continue;
+    const term = rule.term.trim();
+    if (!term) continue;
+    result = result.split(term).join(rule.spokenAs);
+  }
+  return result;
+}
+
 export const MAX_CHAR_LIMIT = 25000;
 export const CHUNK_SIZE_CHARS = 3400;
 
@@ -115,6 +137,30 @@ export const PAUSE_PRESETS: PausePreset[] = [
   { seconds: 2, arLabel: "وقفة 2 ث", enLabel: "2s Pause", token: "[pause:2s]" },
   { seconds: 3, arLabel: "وقفة 3 ث", enLabel: "3s Pause", token: "[pause:3s]" },
   { seconds: 5, arLabel: "وقفة 5 ث", enLabel: "5s Pause", token: "[pause:5s]" },
+];
+
+export interface ExpressionCuePreset {
+  token: string;
+  arLabel: string;
+  enLabel: string;
+}
+
+export const EXPRESSION_CUES: ExpressionCuePreset[] = [
+  { token: "<breath>", arLabel: "نَفَس طبيعي", enLabel: "Breath" },
+  { token: "<laugh>", arLabel: "ضحكة خفيفة", enLabel: "Laugh" },
+  { token: "<gasp>", arLabel: "شهقة دهشة", enLabel: "Gasp" },
+];
+
+export interface AcousticSpaceOption {
+  id: AcousticSpaceId;
+  arLabel: string;
+  enLabel: string;
+}
+
+export const ACOUSTIC_SPACE_OPTIONS: AcousticSpaceOption[] = [
+  { id: "dry", arLabel: "استوديو معزول", enLabel: "Dry Booth" },
+  { id: "studio", arLabel: "غرفة دافئة", enLabel: "Warm Room" },
+  { id: "hall", arLabel: "قاعة سينمائية", enLabel: "Cinematic Hall" },
 ];
 
 export const MUSIC_PRESETS: MusicPreset[] = [
@@ -558,6 +604,30 @@ export const SAMPLE_PHRASES: SamplePhrase[] = [
     enTranslation: "Some voices breathe timeless life and depth into words.",
     text: "خودی کو کر بلند اتنا کہ ہر تقدیر سے پہلے، [pause:1s] خدا بندے سے خود پوچھے بتا تیری رضا کیا ہے۔",
   },
+  {
+    id: "ar-dialogue-doc",
+    language: "arabic",
+    emotion: "documentary",
+    mode: "dialogue",
+    arTitle: "حوار ثنائي وثائقي بالعربية",
+    enTitle: "Arabic Documentary Dialogue",
+    arTranslation: "حوار صوتي ثنائي بين راوٍ ومحللة ثقافية جاهز للتشغيل المباشر.",
+    enTranslation: "Two-speaker Arabic documentary exchange ready to synthesize.",
+    text: "حين ننظر إلى المخطوطات القديمة في هذه المكتبة، نكتشف أن كل سطر يحكي رحلة مدينة بأكملها.",
+    speaker2Text: "صحيح، والأجمل أن حفظ هذه النصوص رقمياً يمنح الأجيال الجديدة فرصة لسماع التاريخ حياً.",
+  },
+  {
+    id: "en-dialogue-podcast",
+    language: "english",
+    emotion: "enthusiastic",
+    mode: "dialogue",
+    arTitle: "حوار بودكاست إنجليزي تفاعلي",
+    enTitle: "English Podcast Dialogue",
+    arTranslation: "نموذج حوار إذاعي حيوي بين مضيف وضيفة باللغة الإنجليزية.",
+    enTranslation: "Lively English podcast conversation between two distinct voices.",
+    text: "Welcome back to the studio! Today we are exploring how sound design transforms simple narration into cinema.",
+    speaker2Text: "Thanks for having me. When a pause hits at the right moment, the listener leans right into the story.",
+  },
 ];
 
 export const UI_COPY = {
@@ -587,6 +657,33 @@ export const UI_COPY = {
     speaker1Label: "المتحدث الأول",
     speaker2Label: "المتحدث الثاني",
     pausesLabel: "إدراج وقفة صمت عند المؤشر (اختياري):",
+    cuesToggleBtn: "تعبيرات صوتية",
+    cuesLabel: "إدراج تعبير صوتي عند المؤشر:",
+    findReplaceBtn: "بحث واستبدال",
+    findPlaceholder: "بحث عن كلمة أو نطق...",
+    replacePlaceholder: "استبدال بـ...",
+    replaceAllBtn: "استبدال الكل",
+    polishToggleBtn: "تنسيق ذكي",
+    polishGoalPauses: "إضافة وقفات درامية",
+    polishGoalDoc: "تحسين أسلوبي وثائقي",
+    polishGoalDiacritics: "ضبط التشكيل والنطق",
+    polishRunBtn: "تطبيق التنسيق",
+    polishingBtn: "جاري التنسيق...",
+    undoBtn: "تراجع",
+    pronunciationBtn: "قاموس النطق",
+    pronunciationTitle: "قاموس النطق المخصص",
+    pronunciationSubtitle:
+      "استبدل المصطلحات الأجنبية أو الاختصارات بنطقها الصوتي الصحيح تلقائياً أثناء التوليد مع بقاء النص الأصلي نظيفاً للترجمة.",
+    pronunciationTermLabel: "الكلمة أو الاختصار في النص",
+    pronunciationSpokenLabel: "النطق الصوتي البديل",
+    pronunciationTermPlaceholder: "مثال: AI Studio أو UNESCO",
+    pronunciationSpokenPlaceholder: "مثال: إيه آي ستوديو أو اليونِسكو",
+    pronunciationAddBtn: "إضافة قاعدة",
+    pronunciationEmpty: "لا توجد قواعد نطق مخصصة بعد. أضف أي كلمة أو اختصار لتحسين نطقه تلقائياً.",
+    pronunciationRulesActive: "قواعد نطق",
+    speaker1NamePlaceholder: "اسم المتحدث الأول",
+    speaker2NamePlaceholder: "اسم المتحدث الثاني",
+    swapSpeakersBtn: "تبديل المتحدثين",
     importFileBtn: "استيراد ملف",
     importTruncatedNotice: "تم استيراد النص واقتصاره على الحد الأقصى (25,000 حرف).",
     clearPausesBtn: "إزالة الوقفات",
@@ -602,7 +699,7 @@ export const UI_COPY = {
     chunksUnit: "أجزاء مدمجة بسلاسة",
     tabVoice: "الأصوات",
     tabEmotion: "المشاعر والسرعة",
-    tabMusic: "الموسيقى الخلفية",
+    tabMusic: "الهندسة والموسيقى",
     voiceSectionTitle: "الأصوات والمشاعر وسرعة النطق",
     genderAll: "الكل",
     genderMale: "أصوات رجالية",
@@ -645,12 +742,20 @@ export const UI_COPY = {
     musicUploadBtn: "اختيار ملف صوتي (MP3 / WAV / OGG)",
     musicUploadedLabel: "الملف المرفوع:",
     musicVolumeLabel: "مستوى صوت الموسيقى",
+    musicIntroLabel: "مقدمة موسيقية قبل الكلام",
+    musicIntroNone: "فوري (0 ث)",
+    musicIntroShort: "1.5 ث",
+    musicIntroMedium: "3 ث",
     autoDuckingLabel: "خفض تلقائي للموسيقى أثناء الكلام",
     autoDuckingHint: "يخفض الموسيقى بلطف عند النطق ويرفعها في وقفات الصمت",
+    voiceMasteringLabel: "تحسين الصوت الإذاعي (Mastering)",
+    voiceMasteringHint: "يوازن ديناميكية الصوت ويضيف دفئاً ووضوحاً استوديو فورياً",
+    acousticSpaceLabel: "العمق والمساحة الصوتية",
     musicPreviewBtn: "معاينة الموسيقى",
     musicStopBtn: "إيقاف",
-    musicMixingLabel: "جاري دمج التعليق الصوتي مع الموسيقى الخلفية...",
+    musicMixingLabel: "جاري معالجة الصوت ودمج الموسيقى...",
     summaryMusicNone: "بدون موسيقى",
+    summaryMastered: "محسّن",
     generateBtn: "توليد التعليق الصوتي",
     generatingBtn: "جاري التوليد...",
     cancelBtn: "إلغاء",
@@ -662,6 +767,10 @@ export const UI_COPY = {
     outputEmpty:
       "اكتب النص وأضف وقفات الصمت أو الموسيقى الخلفية حسب رغبتك، ثم اضغط «توليد التعليق الصوتي» للاستماع والتحميل.",
     downloadWav: "تحميل WAV",
+    downloadSrt: "ترجمة SRT",
+    monitorFinalMix: "المزيج النهائي",
+    monitorRawVoice: "الصوت الخام",
+    loopToggle: "تكرار التشغيل",
     play: "تشغيل",
     pause: "إيقاف مؤقت",
     skipBack5: "رجوع 5 ثوانٍ",
@@ -671,16 +780,20 @@ export const UI_COPY = {
     useExample: "تحميل في الاستوديو",
     voicesShowcaseTitle: "مكتبة الأصوات المتنوعة (رجال ونساء)",
     voicesShowcaseSubtitle: "معاينة فورية لأي صوت باللغة والمشاعر المختارة قبل التوليد الكامل، مع إمكانية تصميم أصواتك الخاصة.",
+    voicesSearchPlaceholder: "ابحث بالاسم أو الأسلوب...",
+    voicesNoMatches: "لا توجد أصوات مطابقة لخيارات البحث.",
     selectVoice: "اختيار",
     selectedVoice: "مختار",
     historyTitle: "السجل المحفوظ",
     historySubtitle: "يتم حفظ آخر 20 مقطعاً مع نصوصها وإعداداتها محلياً في متصفحك.",
+    historySearchPlaceholder: "ابحث في النصوص المحفوظة...",
+    historyNoMatches: "لا توجد نتائج مطابقة في السجل.",
     historyEmpty: "لا توجد مقاطع محفوظة بعد. سيظهر كل مقطع تولده هنا تلقائياً.",
     clearHistory: "مسح السجل",
     replay: "استماع",
     loadToEditor: "استعادة النص",
     deleteItem: "حذف",
-    footerNote: "استوديو الصوت العالمي · جميع اللغات · وقفات صمت دقيقة · دمج موسيقي مدمج",
+    footerNote: "استوديو الصوت العالمي · جميع اللغات · وقفات صمت دقيقة · هندسة ودمج صوتي مدمج",
   },
   en: {
     brand: "Global Voice Studio",
@@ -708,6 +821,33 @@ export const UI_COPY = {
     speaker1Label: "Speaker 1",
     speaker2Label: "Speaker 2",
     pausesLabel: "Insert timed pause at cursor (optional):",
+    cuesToggleBtn: "Vocal Cues",
+    cuesLabel: "Insert expressive vocal cue at cursor:",
+    findReplaceBtn: "Find & Replace",
+    findPlaceholder: "Find word or pronunciation...",
+    replacePlaceholder: "Replace with...",
+    replaceAllBtn: "Replace All",
+    polishToggleBtn: "Smart Polish",
+    polishGoalPauses: "Add Dramatic Pauses",
+    polishGoalDoc: "Documentary Polish",
+    polishGoalDiacritics: "Pronunciation Marks",
+    polishRunBtn: "Apply Polish",
+    polishingBtn: "Polishing...",
+    undoBtn: "Undo",
+    pronunciationBtn: "Pronunciation",
+    pronunciationTitle: "Custom Pronunciation Glossary",
+    pronunciationSubtitle:
+      "Map brand names, acronyms, or foreign words to phonetic spellings for speech synthesis while keeping your script & SRT captions clean.",
+    pronunciationTermLabel: "Written Term / Acronym",
+    pronunciationSpokenLabel: "Spoken Replacement",
+    pronunciationTermPlaceholder: "e.g., AI Studio or UNESCO",
+    pronunciationSpokenPlaceholder: "e.g., A.I. Studio or You-nes-co",
+    pronunciationAddBtn: "Add Rule",
+    pronunciationEmpty: "No custom pronunciation rules yet. Add terms or acronyms above.",
+    pronunciationRulesActive: "pronunciation rules",
+    speaker1NamePlaceholder: "Speaker 1 Name",
+    speaker2NamePlaceholder: "Speaker 2 Name",
+    swapSpeakersBtn: "Swap Speakers",
     importFileBtn: "Import File",
     importTruncatedNotice: "File imported and trimmed to the 25,000 character limit.",
     clearPausesBtn: "Clear Pauses",
@@ -723,7 +863,7 @@ export const UI_COPY = {
     chunksUnit: "seamless segments",
     tabVoice: "Voices",
     tabEmotion: "Emotion & Pace",
-    tabMusic: "Background Music",
+    tabMusic: "Mastering & Music",
     voiceSectionTitle: "Voices, Emotion & Speech Pace",
     genderAll: "All",
     genderMale: "Male Voices",
@@ -766,12 +906,20 @@ export const UI_COPY = {
     musicUploadBtn: "Choose Audio File (MP3 / WAV / OGG)",
     musicUploadedLabel: "Uploaded file:",
     musicVolumeLabel: "Music Volume",
+    musicIntroLabel: "Music Intro Lead-In",
+    musicIntroNone: "Immediate (0s)",
+    musicIntroShort: "1.5s Intro",
+    musicIntroMedium: "3s Intro",
     autoDuckingLabel: "Auto-duck music during speech",
     autoDuckingHint: "Smoothly lowers music under spoken phrases and swells in pauses",
+    voiceMasteringLabel: "Broadcast Voice Mastering",
+    voiceMasteringHint: "Adds crisp vocal presence, warmth, and balanced loudness",
+    acousticSpaceLabel: "Room Acoustics",
     musicPreviewBtn: "Audition Music",
     musicStopBtn: "Stop",
-    musicMixingLabel: "Mixing voice narration with background music...",
+    musicMixingLabel: "Processing studio mastering & audio mix...",
     summaryMusicNone: "No music",
+    summaryMastered: "Mastered",
     generateBtn: "Generate Voice-Over",
     generatingBtn: "Synthesizing...",
     cancelBtn: "Cancel",
@@ -783,6 +931,10 @@ export const UI_COPY = {
     outputEmpty:
       "Enter your script, add optional dramatic pauses or background music, and click Generate Voice-Over to listen and download WAV.",
     downloadWav: "Download WAV",
+    downloadSrt: "Export SRT",
+    monitorFinalMix: "Final Mix",
+    monitorRawVoice: "Raw Voice",
+    loopToggle: "Loop playback",
     play: "Play",
     pause: "Pause",
     skipBack5: "Rewind 5s",
@@ -792,15 +944,19 @@ export const UI_COPY = {
     useExample: "Load into Studio",
     voicesShowcaseTitle: "Voice Catalog (Male & Female)",
     voicesShowcaseSubtitle: "Preview any speaker live in your currently chosen language and emotion, or design your own custom voice.",
+    voicesSearchPlaceholder: "Search voices by name or style...",
+    voicesNoMatches: "No voices match your current search.",
     selectVoice: "Select",
     selectedVoice: "Selected",
     historyTitle: "Saved Browser History",
     historySubtitle: "Your latest 20 generated clips and scripts are saved locally in your browser.",
+    historySearchPlaceholder: "Search saved scripts...",
+    historyNoMatches: "No saved clips match your search.",
     historyEmpty: "No saved clips yet. Every clip you generate appears here automatically.",
     clearHistory: "Clear History",
     replay: "Play",
     loadToEditor: "Load Script",
     deleteItem: "Delete",
-    footerNote: "Global Voice Studio · Multi-Language · Exact Pauses · Integrated Music Mixing",
+    footerNote: "Global Voice Studio · Multi-Language · Exact Pauses · Studio Mastering & Mixing",
   },
 } as const;

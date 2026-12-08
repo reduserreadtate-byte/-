@@ -350,3 +350,113 @@ export function extractWaveformPeaks(base64: string, barCount = 60): number[] {
     return Array.from({ length: barCount }, () => 0.25);
   }
 }
+
+function formatSrtTimestamp(totalSeconds: number): string {
+  const safe = Math.max(0, totalSeconds);
+  const hours = Math.floor(safe / 3600);
+  const mins = Math.floor((safe % 3600) / 60);
+  const secs = Math.floor(safe % 60);
+  const ms = Math.round((safe - Math.floor(safe)) * 1000) % 1000;
+  return `${String(hours).padStart(2, "0")}:${String(mins).padStart(
+    2,
+    "0"
+  )}:${String(secs).padStart(2, "0")},${String(ms).padStart(3, "0")}`;
+}
+
+export function generateSrtFromScript(params: {
+  text: string;
+  speaker2Text?: string;
+  mode: "single" | "dialogue";
+  totalDurationSec: number;
+  introOffsetSec?: number;
+}): string {
+  const introOffset = Math.max(0, Math.min(5, params.introOffsetSec ?? 0));
+  const duration = Math.max(1, params.totalDurationSec);
+  const effectiveDuration = Math.max(0.8, duration - introOffset);
+  const stripCues = (str: string) =>
+    str
+      .replace(/<\s*(breath|laugh|gasp|sigh)\s*>/gi, " ")
+      .replace(/\|[^|\n]+\|/g, " ")
+      .replace(/\s+/g, " ")
+      .trim();
+
+  if (params.mode === "dialogue") {
+    const line1 = stripCues(stripPauseTokens(params.text));
+    const line2 = stripCues(stripPauseTokens(params.speaker2Text ?? ""));
+    const entries = [line1, line2].filter(Boolean);
+    if (entries.length === 0) return "";
+    const totalChars = entries.reduce((sum, item) => sum + item.length, 0) || 1;
+    let cursor = introOffset;
+    return entries
+      .map((entry, idx) => {
+        const segDur = (entry.length / totalChars) * effectiveDuration;
+        const start = cursor;
+        const end = idx === entries.length - 1 ? duration : cursor + segDur;
+        cursor = end;
+        return `${idx + 1}\n${formatSrtTimestamp(start)} --> ${formatSrtTimestamp(
+          end
+        )}\n${entry}`;
+      })
+      .join("\n\n");
+  }
+
+  const parsed = parseScriptWithPauses(params.text, 25000);
+  let totalSilenceSec = 0;
+  const captionUnits: Array<
+    { type: "silence"; sec: number } | { type: "caption"; text: string }
+  > = [];
+
+  for (const seg of parsed) {
+    if (seg.type === "silence") {
+      totalSilenceSec += seg.durationSec;
+      captionUnits.push({ type: "silence", sec: seg.durationSec });
+    } else {
+      const cleaned = stripCues(seg.text);
+      if (!cleaned) continue;
+      const sentences = cleaned
+        .split(/(?<=[.!?؟۔。\n])\s+/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const pieces = sentences.length > 0 ? sentences : [cleaned];
+      for (const piece of pieces) {
+        captionUnits.push({ type: "caption", text: piece });
+      }
+    }
+  }
+
+  const captionOnly = captionUnits.filter(
+    (u): u is { type: "caption"; text: string } => u.type === "caption"
+  );
+  if (captionOnly.length === 0) return "";
+
+  const totalChars =
+    captionOnly.reduce((sum, c) => sum + Math.max(1, c.text.length), 0) || 1;
+  const effectiveSilence = Math.min(totalSilenceSec, effectiveDuration * 0.7);
+  const speechBudget = Math.max(0.5, effectiveDuration - effectiveSilence);
+  const silenceScale =
+    totalSilenceSec > 0 ? effectiveSilence / totalSilenceSec : 1;
+
+  let cursor = introOffset;
+  let index = 1;
+  const blocks: string[] = [];
+
+  for (const unit of captionUnits) {
+    if (unit.type === "silence") {
+      cursor += unit.sec * silenceScale;
+    } else {
+      const segDur =
+        (Math.max(1, unit.text.length) / totalChars) * speechBudget;
+      const start = cursor;
+      const end = Math.min(duration, start + segDur);
+      cursor = end;
+      blocks.push(
+        `${index}\n${formatSrtTimestamp(start)} --> ${formatSrtTimestamp(end)}\n${
+          unit.text
+        }`
+      );
+      index += 1;
+    }
+  }
+
+  return blocks.join("\n\n");
+}

@@ -8,6 +8,8 @@ import {
 } from "react";
 import {
   AlertCircle,
+  ArrowLeftRight,
+  BookOpen,
   Check,
   Clock,
   Copy,
@@ -25,19 +27,26 @@ import {
   Play,
   Plus,
   RotateCcw,
+  Search,
   SlidersHorizontal,
+  Sparkles,
   Square,
   Sun,
   Trash2,
+  Undo2,
   Upload,
   Volume2,
+  Wand2,
   X,
 } from "lucide-react";
 import { AudioPlayerCard } from "./components/AudioPlayerCard";
 import { CustomVoiceModal } from "./components/CustomVoiceModal";
+import { PronunciationModal } from "./components/PronunciationModal";
 import {
+  ACOUSTIC_SPACE_OPTIONS,
   CHUNK_SIZE_CHARS,
   EMOTION_OPTIONS,
+  EXPRESSION_CUES,
   MAX_CHAR_LIMIT,
   MUSIC_PRESETS,
   PACE_OPTIONS,
@@ -46,13 +55,16 @@ import {
   STUDIO_LANGUAGES,
   UI_COPY,
   VOICE_PERSONAS,
+  applyPronunciationRules,
   customSpecToVoicePersona,
+  type AcousticSpaceId,
   type BaseVoiceId,
   type BuiltInMusicId,
   type CustomVoiceSpec,
   type EmotionId,
   type LanguageId,
   type PaceId,
+  type PronunciationRule,
   type SamplePhrase,
   type UiLang,
 } from "./data/studioPresets";
@@ -65,18 +77,23 @@ import {
   clearAllHistoryClips,
   deleteHistoryClip,
   loadCachedPreview,
+  loadCachedSpeechSegment,
   loadCustomVoices,
   loadHistoryClips,
+  loadPronunciationRules,
   loadSettings,
   saveCachedPreview,
+  saveCachedSpeechSegment,
   saveCustomVoices,
   saveHistoryClip,
+  savePronunciationRules,
   saveSettings,
   type StoredHistoryClip,
 } from "./utils/storage";
 import {
   assembleSpeechAndSilenceWav,
   base64WavToBlob,
+  generateSrtFromScript,
   parseScriptWithPauses,
   splitTextIntoChunks,
   stripPauseTokens,
@@ -84,9 +101,11 @@ import {
 } from "./utils/wavUtils";
 import {
   GeminiClientError,
+  polishScriptClient,
   previewVoiceClient,
   synthesizeSpeechClient,
   translateTextClient,
+  type ScriptPolishGoal,
 } from "./services/geminiService";
 
 export default function App() {
@@ -188,8 +207,21 @@ export default function App() {
       ? Math.max(0, Math.min(100, initialSettings.musicVolume))
       : 25
   );
+  const [musicIntroSec, setMusicIntroSec] = useState<number>(
+    typeof initialSettings.musicIntroSec === "number"
+      ? Math.max(0, Math.min(5, initialSettings.musicIntroSec))
+      : 0
+  );
   const [autoDucking, setAutoDucking] = useState<boolean>(
     initialSettings.autoDucking !== false
+  );
+  const [voiceMastering, setVoiceMastering] = useState<boolean>(
+    initialSettings.voiceMastering === true
+  );
+  const [acousticSpace, setAcousticSpace] = useState<AcousticSpaceId>(
+    ACOUSTIC_SPACE_OPTIONS.some((a) => a.id === initialSettings.acousticSpace)
+      ? initialSettings.acousticSpace!
+      : "dry"
   );
   const [inspectorTab, setInspectorTab] = useState<"voice" | "emotion" | "music">("voice");
   const [customMusicBuffer, setCustomMusicBuffer] = useState<AudioBuffer | null>(null);
@@ -198,6 +230,33 @@ export default function App() {
   const [isMixingMusic, setIsMixingMusic] = useState<boolean>(false);
   const musicPreviewAudioRef = useRef<HTMLAudioElement | null>(null);
   const musicPreviewUrlRef = useRef<string | null>(null);
+
+  // Studio productivity, pronunciation & filter controls
+  const [speaker1Name, setSpeaker1Name] = useState<string>(
+    initialSettings.speaker1Name ?? ""
+  );
+  const [speaker2Name, setSpeaker2Name] = useState<string>(
+    initialSettings.speaker2Name ?? ""
+  );
+  const [pronunciationRules, setPronunciationRules] = useState<PronunciationRule[]>(() =>
+    loadPronunciationRules()
+  );
+  const [isPronunciationModalOpen, setIsPronunciationModalOpen] = useState<boolean>(false);
+  const [showPolishBar, setShowPolishBar] = useState<boolean>(false);
+  const [polishGoal, setPolishGoal] = useState<ScriptPolishGoal>("pauses");
+  const [isPolishing, setIsPolishing] = useState<boolean>(false);
+  const [scriptUndoSnapshot, setScriptUndoSnapshot] = useState<{
+    text: string;
+    speaker2Text: string;
+  } | null>(null);
+  const [showCuesBar, setShowCuesBar] = useState<boolean>(false);
+  const [showFindReplace, setShowFindReplace] = useState<boolean>(false);
+  const [findQuery, setFindQuery] = useState<string>("");
+  const [replaceQuery, setReplaceQuery] = useState<string>("");
+  const [voiceCatalogSearch, setVoiceCatalogSearch] = useState<string>("");
+  const [voiceCatalogGender, setVoiceCatalogGender] = useState<"all" | "male" | "female">("all");
+  const [historySearch, setHistorySearch] = useState<string>("");
+  const [historyLangFilter, setHistoryLangFilter] = useState<"all" | LanguageId>("all");
 
   // Generation & Audio output state
   const [isGenerating, setIsGenerating] = useState<boolean>(false);
@@ -250,6 +309,8 @@ export default function App() {
       mode,
       voicePersonaId,
       speaker2PersonaId,
+      speaker1Name,
+      speaker2Name,
       emotionId,
       paceId,
       customStyle,
@@ -258,7 +319,10 @@ export default function App() {
       translationEnabled,
       musicId: musicId === "custom" ? "none" : musicId,
       musicVolume,
+      musicIntroSec,
       autoDucking,
+      voiceMastering,
+      acousticSpace,
     });
   }, [
     theme,
@@ -267,6 +331,8 @@ export default function App() {
     mode,
     voicePersonaId,
     speaker2PersonaId,
+    speaker1Name,
+    speaker2Name,
     emotionId,
     paceId,
     customStyle,
@@ -275,12 +341,19 @@ export default function App() {
     translationEnabled,
     musicId,
     musicVolume,
+    musicIntroSec,
     autoDucking,
+    voiceMastering,
+    acousticSpace,
   ]);
 
   useEffect(() => {
     saveCustomVoices(customVoices);
   }, [customVoices]);
+
+  useEffect(() => {
+    savePronunciationRules(pronunciationRules);
+  }, [pronunciationRules]);
 
   useEffect(() => {
     loadHistoryClips().then((clips) => {
@@ -296,19 +369,22 @@ export default function App() {
     };
   }, []);
 
-  // Dynamically mix raw voice with active background music & volume (zero API cost!)
+  // Dynamically mix raw voice with active mastering, room acoustics, and music (zero API cost!)
   useEffect(() => {
     if (!rawVoiceBase64) {
       setFinalAudioBase64(null);
       return;
     }
 
+    const hasMusic =
+      musicId !== "none" &&
+      musicVolume > 0 &&
+      (musicId !== "custom" || Boolean(customMusicBuffer));
+
     if (
       skipAutoMix ||
       isCurrentPreview ||
-      musicId === "none" ||
-      musicVolume <= 0 ||
-      (musicId === "custom" && !customMusicBuffer)
+      (!hasMusic && !voiceMastering && acousticSpace === "dry")
     ) {
       setFinalAudioBase64(rawVoiceBase64);
       setIsMixingMusic(false);
@@ -325,7 +401,10 @@ export default function App() {
           musicId,
           customMusicBuffer,
           musicVolumePercent: musicVolume,
+          musicIntroSec,
           autoDucking,
+          voiceMastering,
+          acousticSpace,
         });
         if (!cancelled) {
           setFinalAudioBase64(mixed);
@@ -355,7 +434,10 @@ export default function App() {
     musicId,
     customMusicBuffer,
     musicVolume,
+    musicIntroSec,
     autoDucking,
+    voiceMastering,
+    acousticSpace,
   ]);
 
   const activeLanguage = useMemo(
@@ -415,6 +497,45 @@ export default function App() {
     () => MUSIC_PRESETS.find((m) => m.id === musicId) ?? MUSIC_PRESETS[0],
     [musicId]
   );
+
+  const activeAcousticPreset = useMemo(
+    () => ACOUSTIC_SPACE_OPTIONS.find((a) => a.id === acousticSpace) ?? ACOUSTIC_SPACE_OPTIONS[0],
+    [acousticSpace]
+  );
+
+  const catalogVoices = useMemo(() => {
+    const q = voiceCatalogSearch.trim().toLowerCase();
+    return allVoices.filter((v) => {
+      if (voiceCatalogGender !== "all" && v.gender !== voiceCatalogGender) {
+        return false;
+      }
+      if (!q) return true;
+      return (
+        v.arName.toLowerCase().includes(q) ||
+        v.enName.toLowerCase().includes(q) ||
+        v.arDescription.toLowerCase().includes(q) ||
+        v.enDescription.toLowerCase().includes(q) ||
+        v.arBestFor.toLowerCase().includes(q) ||
+        v.enBestFor.toLowerCase().includes(q)
+      );
+    });
+  }, [allVoices, voiceCatalogGender, voiceCatalogSearch]);
+
+  const filteredHistory = useMemo(() => {
+    const q = historySearch.trim().toLowerCase();
+    return history.filter((item) => {
+      if (historyLangFilter !== "all" && item.language !== historyLangFilter) {
+        return false;
+      }
+      if (!q) return true;
+      return (
+        item.text.toLowerCase().includes(q) ||
+        (item.speaker2Text ?? "").toLowerCase().includes(q) ||
+        (item.voiceLabel ?? "").toLowerCase().includes(q) ||
+        item.language.toLowerCase().includes(q)
+      );
+    });
+  }, [history, historyLangFilter, historySearch]);
 
   const estimatedSpeechSegments = useMemo(() => {
     const trimmed = text.trim();
@@ -581,7 +702,19 @@ export default function App() {
     });
   };
 
+  const pushUndoSnapshot = () => {
+    setScriptUndoSnapshot({ text, speaker2Text });
+  };
+
+  const handleUndoScript = () => {
+    if (!scriptUndoSnapshot) return;
+    setText(scriptUndoSnapshot.text);
+    setSpeaker2Text(scriptUndoSnapshot.speaker2Text);
+    setScriptUndoSnapshot(null);
+  };
+
   const handleClearPauses = () => {
+    pushUndoSnapshot();
     const cleanPauses = (val: string) =>
       val
         .replace(/[ \t]*\[pause\s*:\s*\d+(?:\.\d+)?\s*s?\][ \t]*/gi, " ")
@@ -591,6 +724,109 @@ export default function App() {
     if (mode === "dialogue") {
       setSpeaker2Text((prev) => cleanPauses(prev));
     }
+  };
+
+  const handleReplaceAll = () => {
+    if (!findQuery) return;
+    pushUndoSnapshot();
+    setText((prev) => prev.split(findQuery).join(replaceQuery));
+    if (mode === "dialogue") {
+      setSpeaker2Text((prev) => prev.split(findQuery).join(replaceQuery));
+    }
+  };
+
+  const handlePolishScript = async () => {
+    const trimmed = text.trim();
+    if (!trimmed || isPolishing || isGenerating) return;
+
+    setIsPolishing(true);
+    setErrorMessage(null);
+    pushUndoSnapshot();
+
+    try {
+      const res1 = await polishScriptClient({
+        text: trimmed,
+        language,
+        emotion: emotionId,
+        goal: polishGoal,
+      });
+      if (res1.polishedText) {
+        setText(res1.polishedText.slice(0, MAX_CHAR_LIMIT));
+      }
+      if (mode === "dialogue" && speaker2Text.trim()) {
+        const res2 = await polishScriptClient({
+          text: speaker2Text.trim(),
+          language,
+          emotion: emotionId,
+          goal: polishGoal,
+        });
+        if (res2.polishedText) {
+          setSpeaker2Text(res2.polishedText.slice(0, MAX_CHAR_LIMIT));
+        }
+      }
+    } catch (err) {
+      setErrorMessage(formatApiError(err, "Failed to polish script."));
+    } finally {
+      setIsPolishing(false);
+    }
+  };
+
+  const handleAddPronunciationRule = (term: string, spokenAs: string) => {
+    setPronunciationRules((prev) => [
+      {
+        id: `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        term,
+        spokenAs,
+        enabled: true,
+      },
+      ...prev,
+    ]);
+  };
+
+  const handleTogglePronunciationRule = (id: string) => {
+    setPronunciationRules((prev) =>
+      prev.map((r) => (r.id === id ? { ...r, enabled: !r.enabled } : r))
+    );
+  };
+
+  const handleDeletePronunciationRule = (id: string) => {
+    setPronunciationRules((prev) => prev.filter((r) => r.id !== id));
+  };
+
+  const handleSwapDialogueSpeakers = () => {
+    pushUndoSnapshot();
+    setText(speaker2Text);
+    setSpeaker2Text(text);
+    setVoicePersonaId(speaker2PersonaId);
+    setSpeaker2PersonaId(voicePersonaId);
+    setSpeaker1Name(speaker2Name);
+    setSpeaker2Name(speaker1Name);
+  };
+
+  const handleDownloadSrt = (durationSec: number) => {
+    const hasMusic =
+      musicId !== "none" &&
+      musicVolume > 0 &&
+      (musicId !== "custom" || Boolean(customMusicBuffer));
+    const introOffsetSec = hasMusic ? musicIntroSec : 0;
+
+    const srt = generateSrtFromScript({
+      text,
+      speaker2Text,
+      mode,
+      totalDurationSec: durationSec > 0 ? durationSec : 10,
+      introOffsetSec,
+    });
+    if (!srt) return;
+    const blob = new Blob([srt], { type: "text/plain;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = `subtitles-${language}-${Date.now()}.srt`;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    URL.revokeObjectURL(url);
   };
 
   const handleImportScriptFile = async (e: ChangeEvent<HTMLInputElement>) => {
@@ -620,6 +856,7 @@ export default function App() {
       }
 
       if (!content) return;
+      pushUndoSnapshot();
 
       if (content.length > MAX_CHAR_LIMIT) {
         setText(content.slice(0, MAX_CHAR_LIMIT));
@@ -729,9 +966,19 @@ export default function App() {
 
       if (isQuota) {
         const waitNote = err.retryAfter ? ` (${err.retryAfter})` : "";
+        const isDailyQuota =
+          /PerDay|FreeTier|retry in \d+h/i.test(err.message) ||
+          (err.retryAfter ? /\d+h/i.test(err.retryAfter) : false);
+
+        if (isDailyQuota) {
+          return uiLang === "ar"
+            ? `تم استنفاد الحصة اليومية المجانية لمحركات توليد الصوت المتاحة${waitNote}. يمكنك تحديد مفتاح API مدفوع من لوحة Settings > Secrets للحصول على سعة أعلى دون انقطاع.`
+            : `Daily Free Tier quota was reached across the available speech engines${waitNote}. You can select a billing-enabled API key in Settings > Secrets for higher limits.`;
+        }
+
         return uiLang === "ar"
-          ? `تم بلوغ الحد اليومي المجاني لمحرك توليد الصوت (10 طلبات يومياً على الخطة المجانية)${waitNote}. يمكنك تحديد مفتاح مدفوع من لوحة Settings > Secrets للحصول على سعة أعلى دون انقطاع.`
-          : `Daily Free Tier speech quota reached (10 requests/day)${waitNote}. You can select a billing-enabled API key in Settings > Secrets for higher limits.`;
+          ? `تم الوصول مؤقتاً لحد سرعة الطلبات${waitNote}. يرجى الانتظار بضع ثوانٍ والمحاولة مجدداً، أو اختيار مفتاح مدفوع في Settings > Secrets.`
+          : `Temporary rate limit reached${waitNote}. Please wait a few seconds and try again, or use a billing-enabled key in Settings > Secrets.`;
       }
 
       if (
@@ -887,12 +1134,50 @@ export default function App() {
     setIsGenerating(true);
     setErrorMessage(null);
 
+    const hasVocalCueSyntax = (value: string) =>
+      /<\s*(breath|laugh|gasp|sigh)\s*>|\|[^|\n]+\|/i.test(value);
+
+    const spokenScript1 = applyPronunciationRules(trimmed1, pronunciationRules);
+    const spokenScript2 = applyPronunciationRules(trimmed2, pronunciationRules);
+    const resolvedSpeaker1Name = speaker1Name.trim().slice(0, 60) || "Speaker 1";
+    const resolvedSpeaker2Name = speaker2Name.trim().slice(0, 60) || "Speaker 2";
+
     try {
+      const synthesizeWithSegmentCache = async (
+        synthParams: Parameters<typeof synthesizeSpeechClient>[0]
+      ): Promise<string> => {
+        const cacheKey = JSON.stringify([
+          synthParams.mode,
+          synthParams.language,
+          synthParams.voiceName,
+          synthParams.voicePersonaHint ?? "",
+          synthParams.emotion,
+          synthParams.pace,
+          synthParams.style ?? "",
+          Boolean(synthParams.isCustomVoice),
+          synthParams.text,
+          synthParams.speaker1Name ?? "",
+          synthParams.speaker2Name ?? "",
+          synthParams.speaker2VoiceName ?? "",
+          synthParams.speaker2VoicePersonaHint ?? "",
+          synthParams.speaker2Text ?? "",
+        ]);
+
+        const cachedBase64 = await loadCachedSpeechSegment(cacheKey);
+        if (cachedBase64) {
+          return cachedBase64;
+        }
+
+        const data = await synthesizeSpeechClient(synthParams);
+        await saveCachedSpeechSegment(cacheKey, data.audioBase64);
+        return data.audioBase64;
+      };
+
       let assembledVoiceBase64 = "";
 
       if (mode === "dialogue") {
-        const clean1 = stripPauseTokens(trimmed1);
-        const clean2 = stripPauseTokens(trimmed2);
+        const clean1 = stripPauseTokens(spokenScript1);
+        const clean2 = stripPauseTokens(spokenScript2);
         const chunks1 = splitTextIntoChunks(clean1, CHUNK_SIZE_CHARS);
         const chunks2 = splitTextIntoChunks(clean2, CHUNK_SIZE_CHARS);
         const totalSteps = Math.max(chunks1.length, chunks2.length);
@@ -906,7 +1191,7 @@ export default function App() {
           const part2 = chunks2[i] ?? "";
 
           if (part1 && part2) {
-            const data = await synthesizeSpeechClient({
+            const audioBase64 = await synthesizeWithSegmentCache({
               text: part1,
               language,
               voiceName: activeVoice.baseVoice,
@@ -915,18 +1200,18 @@ export default function App() {
               pace: paceId,
               style: customStyle,
               mode: "dialogue",
-              speaker1Name: "Speaker 1",
-              speaker2Name: "Speaker 2",
+              speaker1Name: resolvedSpeaker1Name,
+              speaker2Name: resolvedSpeaker2Name,
               speaker2VoiceName: activeVoice2.baseVoice,
               speaker2VoicePersonaHint: activeVoice2.personaHint,
               speaker2Text: part2,
               signal: controller.signal,
             });
-            segments.push({ type: "wav", base64: data.audioBase64 });
+            segments.push({ type: "wav", base64: audioBase64 });
           } else {
             const singlePart = part1 || part2;
             const singlePersona = part1 ? activeVoice : activeVoice2;
-            const data = await synthesizeSpeechClient({
+            const audioBase64 = await synthesizeWithSegmentCache({
               text: singlePart,
               language,
               voiceName: singlePersona.baseVoice,
@@ -935,10 +1220,11 @@ export default function App() {
               pace: paceId,
               style: customStyle,
               mode: "single",
-              isCustomVoice: Boolean(singlePersona.isCustom),
+              isCustomVoice:
+                Boolean(singlePersona.isCustom) || hasVocalCueSyntax(singlePart),
               signal: controller.signal,
             });
-            segments.push({ type: "wav", base64: data.audioBase64 });
+            segments.push({ type: "wav", base64: audioBase64 });
           }
         }
 
@@ -946,7 +1232,7 @@ export default function App() {
         setChunkProgress({ current: totalSteps, total: totalSteps, merging: true });
         assembledVoiceBase64 = assembleSpeechAndSilenceWav(segments);
       } else {
-        const parsedSegments = parseScriptWithPauses(trimmed1, CHUNK_SIZE_CHARS);
+        const parsedSegments = parseScriptWithPauses(spokenScript1, CHUNK_SIZE_CHARS);
         const speechSegments = parsedSegments.filter((s) => s.type === "speech");
 
         if (speechSegments.length === 0) {
@@ -974,7 +1260,7 @@ export default function App() {
               merging: false,
             });
 
-            const data = await synthesizeSpeechClient({
+            const audioBase64 = await synthesizeWithSegmentCache({
               text: seg.text,
               language,
               voiceName: activeVoice.baseVoice,
@@ -983,10 +1269,11 @@ export default function App() {
               pace: paceId,
               style: customStyle,
               mode: "single",
-              isCustomVoice: Boolean(activeVoice.isCustom),
+              isCustomVoice:
+                Boolean(activeVoice.isCustom) || hasVocalCueSyntax(seg.text),
               signal: controller.signal,
             });
-            assemblySegments.push({ type: "wav", base64: data.audioBase64 });
+            assemblySegments.push({ type: "wav", base64: audioBase64 });
           }
         }
 
@@ -999,19 +1286,22 @@ export default function App() {
         throw new Error("No audio generated.");
       }
 
-      // Mix immediately with background music if enabled so playback & download match
-      let initialMixed = assembledVoiceBase64;
-      if (
+      // Mix immediately with mastering, room acoustics, and background music if enabled
+      const hasMusic =
         musicId !== "none" &&
         musicVolume > 0 &&
-        (musicId !== "custom" || customMusicBuffer)
-      ) {
+        (musicId !== "custom" || Boolean(customMusicBuffer));
+      let initialMixed = assembledVoiceBase64;
+      if (hasMusic || voiceMastering || acousticSpace !== "dry") {
         initialMixed = await mixVoiceWithBackgroundMusic({
           voiceBase64: assembledVoiceBase64,
           musicId,
           customMusicBuffer,
           musicVolumePercent: musicVolume,
+          musicIntroSec,
           autoDucking,
+          voiceMastering,
+          acousticSpace,
         });
       }
 
@@ -1397,6 +1687,27 @@ export default function App() {
                   )}
                 </div>
 
+                {showCuesBar && (
+                  <div className="flex flex-wrap items-center gap-2 p-2.5 bg-slate-50 dark:bg-zinc-950 border border-slate-200 dark:border-zinc-800 rounded-lg">
+                    <span className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-600 dark:text-zinc-400">
+                      <Sparkles className="w-3.5 h-3.5 text-teal-700 dark:text-emerald-400" />
+                      <span>{t.cuesLabel}</span>
+                    </span>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {EXPRESSION_CUES.map((cue) => (
+                        <button
+                          key={cue.token}
+                          type="button"
+                          onClick={() => handleInsertPause(cue.token)}
+                          className="px-2.5 py-1 text-xs font-medium text-slate-700 dark:text-zinc-200 bg-white dark:bg-zinc-900 hover:bg-teal-50 dark:hover:bg-emerald-950/70 hover:text-teal-800 dark:hover:text-emerald-300 border border-slate-200 dark:border-zinc-700 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                        >
+                          + {uiLang === "ar" ? cue.arLabel : cue.enLabel}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
                 <input
                   ref={scriptFileInputRef}
                   type="file"
@@ -1407,17 +1718,99 @@ export default function App() {
 
                 <div className="flex flex-col flex-1">
                   <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
-                    <label
-                      htmlFor="studio-script-input"
-                      className="text-xs font-semibold text-slate-700 dark:text-zinc-200"
-                    >
-                      {mode === "dialogue" ? t.speaker1Label : t.textLabel}
-                    </label>
-                    <div className="flex flex-wrap items-center gap-3 text-xs text-slate-500 dark:text-zinc-400">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <label
+                        htmlFor="studio-script-input"
+                        className="text-xs font-semibold text-slate-700 dark:text-zinc-200"
+                      >
+                        {mode === "dialogue" ? t.speaker1Label : t.textLabel}
+                      </label>
+                      {mode === "dialogue" && (
+                        <input
+                          type="text"
+                          value={speaker1Name}
+                          onChange={(e) => setSpeaker1Name(e.target.value)}
+                          placeholder={t.speaker1NamePlaceholder}
+                          maxLength={40}
+                          className="px-2.5 py-1 text-xs bg-slate-50 dark:bg-zinc-950 border border-slate-200 dark:border-zinc-800 rounded-md focus:outline-none focus:ring-2 focus:ring-teal-700/30 dark:focus:ring-emerald-500/30 text-slate-800 dark:text-zinc-200 placeholder:text-slate-400 dark:placeholder:text-zinc-500 w-36"
+                        />
+                      )}
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500 dark:text-zinc-400">
+                      {scriptUndoSnapshot && (
+                        <>
+                          <button
+                            type="button"
+                            onClick={handleUndoScript}
+                            className="inline-flex items-center gap-1 text-amber-700 dark:text-amber-400 hover:underline transition-colors cursor-pointer whitespace-nowrap shrink-0 font-medium"
+                          >
+                            <Undo2 className="w-3.5 h-3.5" />
+                            <span>{t.undoBtn}</span>
+                          </button>
+                          <span aria-hidden="true">·</span>
+                        </>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => setShowPolishBar((prev) => !prev)}
+                        className={`inline-flex items-center gap-1 transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+                          showPolishBar
+                            ? "text-teal-700 dark:text-emerald-400 font-semibold"
+                            : "hover:text-slate-900 dark:hover:text-zinc-100"
+                        }`}
+                      >
+                        <Wand2 className="w-3.5 h-3.5" />
+                        <span>{t.polishToggleBtn}</span>
+                      </button>
+                      <span aria-hidden="true">·</span>
+                      <button
+                        type="button"
+                        onClick={() => setIsPronunciationModalOpen(true)}
+                        className={`inline-flex items-center gap-1 transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+                          pronunciationRules.some((r) => r.enabled)
+                            ? "text-teal-700 dark:text-emerald-400 font-semibold"
+                            : "hover:text-slate-900 dark:hover:text-zinc-100"
+                        }`}
+                      >
+                        <BookOpen className="w-3.5 h-3.5" />
+                        <span>
+                          {t.pronunciationBtn}
+                          {pronunciationRules.filter((r) => r.enabled).length > 0
+                            ? ` (${pronunciationRules.filter((r) => r.enabled).length})`
+                            : ""}
+                        </span>
+                      </button>
+                      <span aria-hidden="true">·</span>
+                      <button
+                        type="button"
+                        onClick={() => setShowCuesBar((prev) => !prev)}
+                        className={`inline-flex items-center gap-1 transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+                          showCuesBar
+                            ? "text-teal-700 dark:text-emerald-400 font-semibold"
+                            : "hover:text-slate-900 dark:hover:text-zinc-100"
+                        }`}
+                      >
+                        <Sparkles className="w-3.5 h-3.5" />
+                        <span>{t.cuesToggleBtn}</span>
+                      </button>
+                      <span aria-hidden="true">·</span>
+                      <button
+                        type="button"
+                        onClick={() => setShowFindReplace((prev) => !prev)}
+                        className={`inline-flex items-center gap-1 transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+                          showFindReplace
+                            ? "text-teal-700 dark:text-emerald-400 font-semibold"
+                            : "hover:text-slate-900 dark:hover:text-zinc-100"
+                        }`}
+                      >
+                        <Search className="w-3.5 h-3.5" />
+                        <span>{t.findReplaceBtn}</span>
+                      </button>
+                      <span aria-hidden="true">·</span>
                       <button
                         type="button"
                         onClick={() => scriptFileInputRef.current?.click()}
-                        className="inline-flex items-center gap-1 hover:text-slate-900 dark:hover:text-zinc-100 transition-colors cursor-pointer"
+                        className="inline-flex items-center gap-1 hover:text-slate-900 dark:hover:text-zinc-100 transition-colors cursor-pointer whitespace-nowrap shrink-0"
                       >
                         <FileUp className="w-3.5 h-3.5" />
                         <span>{t.importFileBtn}</span>
@@ -1426,7 +1819,7 @@ export default function App() {
                       <button
                         type="button"
                         onClick={() => handleCopyText(text, "main")}
-                        className="inline-flex items-center gap-1 hover:text-slate-900 dark:hover:text-zinc-100 transition-colors cursor-pointer"
+                        className="inline-flex items-center gap-1 hover:text-slate-900 dark:hover:text-zinc-100 transition-colors cursor-pointer whitespace-nowrap shrink-0"
                       >
                         {copiedId === "main" ? (
                           <Check className="w-3.5 h-3.5 text-teal-700 dark:text-emerald-400" />
@@ -1439,18 +1832,87 @@ export default function App() {
                       <button
                         type="button"
                         onClick={() => {
+                          pushUndoSnapshot();
                           setText("");
                           setTransliteration("");
                           setDetectedSource("");
                           setImportNotice(null);
                         }}
-                        className="inline-flex items-center gap-1 hover:text-slate-900 dark:hover:text-zinc-100 transition-colors cursor-pointer"
+                        className="inline-flex items-center gap-1 hover:text-slate-900 dark:hover:text-zinc-100 transition-colors cursor-pointer whitespace-nowrap shrink-0"
                       >
                         <RotateCcw className="w-3.5 h-3.5" />
                         <span>{t.clearBtn}</span>
                       </button>
                     </div>
                   </div>
+
+                  {showPolishBar && (
+                    <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2 p-2.5 bg-slate-50 dark:bg-zinc-950 border border-slate-200 dark:border-zinc-800 rounded-lg">
+                      <div className="flex flex-wrap items-center gap-1 p-0.5 bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 rounded-md">
+                        {(
+                          [
+                            { id: "pauses", label: t.polishGoalPauses },
+                            { id: "documentary", label: t.polishGoalDoc },
+                            { id: "diacritics", label: t.polishGoalDiacritics },
+                          ] as const
+                        ).map((opt) => (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            onClick={() => setPolishGoal(opt.id)}
+                            className={`px-2.5 py-1 text-xs font-medium rounded-xs transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                              polishGoal === opt.id
+                                ? "bg-teal-700 dark:bg-emerald-600 text-white font-semibold"
+                                : "text-slate-600 dark:text-zinc-400 hover:text-slate-900 dark:hover:text-zinc-100"
+                            }`}
+                          >
+                            {opt.label}
+                          </button>
+                        ))}
+                      </div>
+
+                      <button
+                        type="button"
+                        onClick={handlePolishScript}
+                        disabled={isPolishing || isGenerating || !text.trim()}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-teal-700 hover:bg-teal-800 dark:bg-emerald-600 dark:hover:bg-emerald-500 disabled:opacity-45 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                      >
+                        {isPolishing ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <Wand2 className="w-3.5 h-3.5" />
+                        )}
+                        <span>{isPolishing ? t.polishingBtn : t.polishRunBtn}</span>
+                      </button>
+                    </div>
+                  )}
+
+                  {showFindReplace && (
+                    <div className="mb-2.5 grid grid-cols-1 sm:grid-cols-[1fr_1fr_auto] gap-2 p-2.5 bg-slate-50 dark:bg-zinc-950 border border-slate-200 dark:border-zinc-800 rounded-lg">
+                      <input
+                        type="text"
+                        value={findQuery}
+                        onChange={(e) => setFindQuery(e.target.value)}
+                        placeholder={t.findPlaceholder}
+                        className="px-3 py-1.5 text-xs bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-700 rounded-md focus:outline-none focus:ring-2 focus:ring-teal-700/30 dark:focus:ring-emerald-500/30 text-slate-900 dark:text-zinc-100 placeholder:text-slate-400 dark:placeholder:text-zinc-500"
+                      />
+                      <input
+                        type="text"
+                        value={replaceQuery}
+                        onChange={(e) => setReplaceQuery(e.target.value)}
+                        placeholder={t.replacePlaceholder}
+                        className="px-3 py-1.5 text-xs bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-700 rounded-md focus:outline-none focus:ring-2 focus:ring-teal-700/30 dark:focus:ring-emerald-500/30 text-slate-900 dark:text-zinc-100 placeholder:text-slate-400 dark:placeholder:text-zinc-500"
+                      />
+                      <button
+                        type="button"
+                        onClick={handleReplaceAll}
+                        disabled={!findQuery}
+                        className="px-3 py-1.5 text-xs font-semibold text-white bg-teal-700 hover:bg-teal-800 dark:bg-emerald-600 dark:hover:bg-emerald-500 disabled:opacity-40 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                      >
+                        {t.replaceAllBtn}
+                      </button>
+                    </div>
+                  )}
 
                   <textarea
                     ref={textareaRef}
@@ -1530,20 +1992,41 @@ export default function App() {
                 </div>
 
                 {mode === "dialogue" && (
-                  <div className="flex flex-col pt-2 border-t border-slate-100 dark:border-zinc-800">
-                    <div className="flex items-center justify-between gap-2 mb-2">
-                      <label
-                        htmlFor="studio-speaker2-input"
-                        className="text-xs font-semibold text-slate-700 dark:text-zinc-200"
-                      >
-                        {t.speaker2Label}
-                      </label>
-                      <span
-                        className="font-mono tabular-nums text-xs text-slate-500 dark:text-zinc-400"
-                        dir="ltr"
-                      >
-                        {speaker2Text.length.toLocaleString()} / {MAX_CHAR_LIMIT.toLocaleString()}
-                      </span>
+                  <div className="flex flex-col pt-3 border-t border-slate-100 dark:border-zinc-800">
+                    <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <label
+                          htmlFor="studio-speaker2-input"
+                          className="text-xs font-semibold text-slate-700 dark:text-zinc-200"
+                        >
+                          {t.speaker2Label}
+                        </label>
+                        <input
+                          type="text"
+                          value={speaker2Name}
+                          onChange={(e) => setSpeaker2Name(e.target.value)}
+                          placeholder={t.speaker2NamePlaceholder}
+                          maxLength={40}
+                          className="px-2.5 py-1 text-xs bg-slate-50 dark:bg-zinc-950 border border-slate-200 dark:border-zinc-800 rounded-md focus:outline-none focus:ring-2 focus:ring-teal-700/30 dark:focus:ring-emerald-500/30 text-slate-800 dark:text-zinc-200 placeholder:text-slate-400 dark:placeholder:text-zinc-500 w-36"
+                        />
+                      </div>
+
+                      <div className="flex items-center gap-3">
+                        <button
+                          type="button"
+                          onClick={handleSwapDialogueSpeakers}
+                          className="inline-flex items-center gap-1 text-xs font-medium text-teal-700 dark:text-emerald-400 hover:underline transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                        >
+                          <ArrowLeftRight className="w-3.5 h-3.5" />
+                          <span>{t.swapSpeakersBtn}</span>
+                        </button>
+                        <span
+                          className="font-mono tabular-nums text-xs text-slate-500 dark:text-zinc-400"
+                          dir="ltr"
+                        >
+                          {speaker2Text.length.toLocaleString()} / {MAX_CHAR_LIMIT.toLocaleString()}
+                        </span>
+                      </div>
                     </div>
                     <textarea
                       ref={speaker2TextareaRef}
@@ -1970,6 +2453,34 @@ export default function App() {
                           </span>
                         </div>
 
+                        <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-100 dark:border-zinc-800">
+                          <span className="text-xs font-medium text-slate-600 dark:text-zinc-400">
+                            {t.musicIntroLabel}
+                          </span>
+                          <div className="grid grid-cols-3 gap-1 p-0.5 bg-slate-100 dark:bg-zinc-950 border border-slate-200 dark:border-zinc-800 rounded-lg">
+                            {(
+                              [
+                                { sec: 0, label: t.musicIntroNone },
+                                { sec: 1.5, label: t.musicIntroShort },
+                                { sec: 3, label: t.musicIntroMedium },
+                              ] as const
+                            ).map((item) => (
+                              <button
+                                key={item.sec}
+                                type="button"
+                                onClick={() => setMusicIntroSec(item.sec)}
+                                className={`px-2 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                                  musicIntroSec === item.sec
+                                    ? "bg-white dark:bg-zinc-800 text-slate-900 dark:text-zinc-100 shadow-xs font-semibold"
+                                    : "text-slate-600 dark:text-zinc-400 hover:text-slate-900 dark:hover:text-zinc-200"
+                                }`}
+                              >
+                                {item.label}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+
                         <div className="flex items-start justify-between gap-3 pt-2 border-t border-slate-100 dark:border-zinc-800">
                           <div>
                             <p className="text-xs font-medium text-slate-700 dark:text-zinc-200">
@@ -1996,6 +2507,59 @@ export default function App() {
                         </div>
                       </div>
                     )}
+
+                    {/* Studio Broadcast Mastering & Room Acoustics */}
+                    <div className="pt-3 border-t border-slate-100 dark:border-zinc-800 space-y-3">
+                      <div className="flex items-start justify-between gap-3">
+                        <div>
+                          <p className="text-xs font-semibold text-slate-700 dark:text-zinc-200">
+                            {t.voiceMasteringLabel}
+                          </p>
+                          <p className="text-[11px] text-slate-500 dark:text-zinc-400 mt-0.5">
+                            {t.voiceMasteringHint}
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          role="switch"
+                          aria-checked={voiceMastering}
+                          aria-label={t.voiceMasteringLabel}
+                          onClick={() => setVoiceMastering((prev) => !prev)}
+                          className={`w-8 h-4.5 rounded-full p-0.5 transition-colors flex items-center shrink-0 mt-0.5 cursor-pointer ${
+                            voiceMastering
+                              ? "bg-teal-700 dark:bg-emerald-600 justify-end"
+                              : "bg-slate-300 dark:bg-zinc-700 justify-start"
+                          }`}
+                        >
+                          <span className="w-3.5 h-3.5 rounded-full bg-white shadow-xs" />
+                        </button>
+                      </div>
+
+                      <div>
+                        <span className="block text-xs font-medium text-slate-600 dark:text-zinc-400 mb-1.5">
+                          {t.acousticSpaceLabel}
+                        </span>
+                        <div className="grid grid-cols-3 gap-1 p-1 bg-slate-100 dark:bg-zinc-950 border border-slate-200 dark:border-zinc-800 rounded-lg">
+                          {ACOUSTIC_SPACE_OPTIONS.map((opt) => {
+                            const selected = acousticSpace === opt.id;
+                            return (
+                              <button
+                                key={opt.id}
+                                type="button"
+                                onClick={() => setAcousticSpace(opt.id)}
+                                className={`px-2 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 truncate cursor-pointer ${
+                                  selected
+                                    ? "bg-white dark:bg-zinc-800 text-slate-900 dark:text-zinc-100 shadow-xs font-semibold"
+                                    : "text-slate-600 dark:text-zinc-400 hover:text-slate-900 dark:hover:text-zinc-200"
+                                }`}
+                              >
+                                {uiLang === "ar" ? opt.arLabel : opt.enLabel}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    </div>
 
                     {isMixingMusic && (
                       <p className="text-xs text-teal-700 dark:text-emerald-400 flex items-center gap-1.5">
@@ -2025,6 +2589,24 @@ export default function App() {
                         ? `${activeMusicLabel} (${musicVolume}%)`
                         : t.summaryMusicNone}
                     </span>
+                    {voiceMastering && (
+                      <>
+                        <span aria-hidden="true">·</span>
+                        <span className="text-teal-700 dark:text-emerald-400 font-medium">
+                          {t.summaryMastered}
+                        </span>
+                      </>
+                    )}
+                    {acousticSpace !== "dry" && (
+                      <>
+                        <span aria-hidden="true">·</span>
+                        <span>
+                          {uiLang === "ar"
+                            ? activeAcousticPreset.arLabel
+                            : activeAcousticPreset.enLabel}
+                        </span>
+                      </>
+                    )}
                   </div>
 
                   {errorMessage && (
@@ -2093,6 +2675,7 @@ export default function App() {
 
               <AudioPlayerCard
                 audioBase64={finalAudioBase64}
+                rawAudioBase64={skipAutoMix || isCurrentPreview ? null : rawVoiceBase64}
                 playTriggerId={playTriggerId}
                 languageLabel={activeLanguage.nativeName}
                 voiceLabel={previewedVoiceLabel ?? activeVoiceShortName}
@@ -2101,6 +2684,7 @@ export default function App() {
                 uiLang={uiLang}
                 isPreview={isCurrentPreview}
                 fileNamePrefix={`voice-${language}`}
+                onDownloadSrt={handleDownloadSrt}
               />
             </div>
           </div>
@@ -2171,7 +2755,7 @@ export default function App() {
           id="voices"
           className="max-w-[1200px] mx-auto px-6 py-10 border-t border-slate-200 dark:border-zinc-800"
         >
-          <div className="flex flex-wrap items-end justify-between gap-4 mb-6">
+          <div className="flex flex-wrap items-end justify-between gap-4 mb-5">
             <div>
               <h2 className="text-lg font-bold text-slate-900 dark:text-zinc-100">
                 {t.voicesShowcaseTitle}
@@ -2181,113 +2765,155 @@ export default function App() {
               </p>
             </div>
 
-            <button
-              type="button"
-              onClick={handleOpenCreateCustomVoice}
-              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-teal-800 dark:text-emerald-300 bg-teal-50 dark:bg-emerald-950/60 hover:bg-teal-100 dark:hover:bg-emerald-900/60 border border-teal-200 dark:border-emerald-800/70 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              <Plus className="w-3.5 h-3.5" />
-              <span>{t.addCustomVoiceBtn}</span>
-            </button>
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="relative">
+                <Search className="w-3.5 h-3.5 text-slate-400 dark:text-zinc-500 absolute start-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <input
+                  type="text"
+                  value={voiceCatalogSearch}
+                  onChange={(e) => setVoiceCatalogSearch(e.target.value)}
+                  placeholder={t.voicesSearchPlaceholder}
+                  className="ps-8 pe-3 py-1.5 text-xs bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-700/30 dark:focus:ring-emerald-500/30 text-slate-900 dark:text-zinc-100 placeholder:text-slate-400 dark:placeholder:text-zinc-500 w-48 sm:w-56"
+                />
+              </div>
+
+              <div className="flex items-center gap-1 p-0.5 bg-slate-100 dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 rounded-lg">
+                {(
+                  [
+                    { id: "all", label: t.genderAll },
+                    { id: "male", label: t.genderMale },
+                    { id: "female", label: t.genderFemale },
+                  ] as const
+                ).map((g) => (
+                  <button
+                    key={g.id}
+                    type="button"
+                    onClick={() => setVoiceCatalogGender(g.id)}
+                    className={`px-2.5 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                      voiceCatalogGender === g.id
+                        ? "bg-white dark:bg-zinc-800 text-slate-900 dark:text-zinc-100 shadow-xs"
+                        : "text-slate-600 dark:text-zinc-400 hover:text-slate-900 dark:hover:text-zinc-200"
+                    }`}
+                  >
+                    {g.label}
+                  </button>
+                ))}
+              </div>
+
+              <button
+                type="button"
+                onClick={handleOpenCreateCustomVoice}
+                className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold text-teal-800 dark:text-emerald-300 bg-teal-50 dark:bg-emerald-950/60 hover:bg-teal-100 dark:hover:bg-emerald-900/60 border border-teal-200 dark:border-emerald-800/70 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                <span>{t.addCustomVoiceBtn}</span>
+              </button>
+            </div>
           </div>
 
-          <div className="bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 rounded-xl divide-y divide-slate-200 dark:divide-zinc-800">
-            {allVoices.map((v) => {
-              const isSelected = voicePersonaId === v.id;
-              const isPreviewingThis = previewingVoiceId === v.id;
-              return (
-                <div
-                  key={v.id}
-                  className="px-5 py-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4 hover:bg-slate-50/80 dark:hover:bg-zinc-800/40 transition-colors"
-                >
-                  <div className="min-w-0 space-y-1">
-                    <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500 dark:text-zinc-400">
-                      <span className="text-sm font-semibold text-slate-900 dark:text-zinc-100">
-                        {uiLang === "ar" ? v.arName : v.enName}
-                      </span>
-                      {v.isCustom && (
+          {catalogVoices.length === 0 ? (
+            <div className="bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 rounded-xl p-8 text-center text-sm text-slate-500 dark:text-zinc-400">
+              {t.voicesNoMatches}
+            </div>
+          ) : (
+            <div className="bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 rounded-xl divide-y divide-slate-200 dark:divide-zinc-800">
+              {catalogVoices.map((v) => {
+                const isSelected = voicePersonaId === v.id;
+                const isPreviewingThis = previewingVoiceId === v.id;
+                return (
+                  <div
+                    key={v.id}
+                    className="px-5 py-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4 hover:bg-slate-50/80 dark:hover:bg-zinc-800/40 transition-colors"
+                  >
+                    <div className="min-w-0 space-y-1">
+                      <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500 dark:text-zinc-400">
+                        <span className="text-sm font-semibold text-slate-900 dark:text-zinc-100">
+                          {uiLang === "ar" ? v.arName : v.enName}
+                        </span>
+                        {v.isCustom && (
+                          <>
+                            <span aria-hidden="true">·</span>
+                            <span className="font-medium text-teal-700 dark:text-emerald-400">
+                              {t.customVoicesGroup}
+                            </span>
+                          </>
+                        )}
+                        <span aria-hidden="true">·</span>
+                        <span>
+                          {v.gender === "male"
+                            ? uiLang === "ar"
+                              ? "رجل"
+                              : "Male"
+                            : uiLang === "ar"
+                            ? "امرأة"
+                            : "Female"}
+                        </span>
+                        <span aria-hidden="true">·</span>
+                        <span>{uiLang === "ar" ? v.arBestFor : v.enBestFor}</span>
+                      </div>
+                      <p className="text-xs text-slate-600 dark:text-zinc-400">
+                        {uiLang === "ar" ? v.arDescription : v.enDescription}
+                      </p>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2 shrink-0">
+                      {v.isCustom && v.customSpec && (
                         <>
-                          <span aria-hidden="true">·</span>
-                          <span className="font-medium text-teal-700 dark:text-emerald-400">
-                            {t.customVoicesGroup}
-                          </span>
+                          <button
+                            type="button"
+                            onClick={() => handleOpenEditCustomVoice(v.customSpec!)}
+                            aria-label={t.editCustomVoiceBtn}
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-700 dark:text-zinc-200 bg-slate-100 dark:bg-zinc-800 hover:bg-slate-200 dark:hover:bg-zinc-700 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                          >
+                            <Pencil className="w-3.5 h-3.5" />
+                            <span>{t.editCustomVoiceBtn}</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleDeleteCustomVoice(v.id)}
+                            aria-label={t.deleteCustomVoiceBtn}
+                            className="p-1.5 text-slate-400 hover:text-red-600 dark:text-zinc-500 dark:hover:text-red-400 rounded-md transition-colors cursor-pointer"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
                         </>
                       )}
-                      <span aria-hidden="true">·</span>
-                      <span>
-                        {v.gender === "male"
-                          ? uiLang === "ar"
-                            ? "رجل"
-                            : "Male"
-                          : uiLang === "ar"
-                          ? "امرأة"
-                          : "Female"}
-                      </span>
-                      <span aria-hidden="true">·</span>
-                      <span>{uiLang === "ar" ? v.arBestFor : v.enBestFor}</span>
+
+                      <button
+                        type="button"
+                        onClick={() => handlePreviewVoice(v.id)}
+                        disabled={Boolean(previewingVoiceId) || isGenerating}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-teal-800 dark:text-emerald-300 bg-teal-50 dark:bg-emerald-950/60 hover:bg-teal-100 dark:hover:bg-emerald-900/60 border border-teal-200 dark:border-emerald-800/70 disabled:opacity-50 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                      >
+                        {isPreviewingThis ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <Headphones className="w-3.5 h-3.5" />
+                        )}
+                        <span>{isPreviewingThis ? t.previewing : t.previewBtn}</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setVoicePersonaId(v.id);
+                          setGenderFilter("all");
+                          document.getElementById("studio")?.scrollIntoView({ behavior: "smooth" });
+                        }}
+                        className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                          isSelected
+                            ? "bg-teal-700 dark:bg-emerald-600 text-white"
+                            : "bg-slate-100 dark:bg-zinc-800 text-slate-700 dark:text-zinc-200 hover:bg-slate-200 dark:hover:bg-zinc-700"
+                        }`}
+                      >
+                        {isSelected ? t.selectedVoice : t.selectVoice}
+                      </button>
                     </div>
-                    <p className="text-xs text-slate-600 dark:text-zinc-400">
-                      {uiLang === "ar" ? v.arDescription : v.enDescription}
-                    </p>
                   </div>
-
-                  <div className="flex flex-wrap items-center gap-2 shrink-0">
-                    {v.isCustom && v.customSpec && (
-                      <>
-                        <button
-                          type="button"
-                          onClick={() => handleOpenEditCustomVoice(v.customSpec!)}
-                          aria-label={t.editCustomVoiceBtn}
-                          className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-700 dark:text-zinc-200 bg-slate-100 dark:bg-zinc-800 hover:bg-slate-200 dark:hover:bg-zinc-700 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-                        >
-                          <Pencil className="w-3.5 h-3.5" />
-                          <span>{t.editCustomVoiceBtn}</span>
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => handleDeleteCustomVoice(v.id)}
-                          aria-label={t.deleteCustomVoiceBtn}
-                          className="p-1.5 text-slate-400 hover:text-red-600 dark:text-zinc-500 dark:hover:text-red-400 rounded-md transition-colors cursor-pointer"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
-                      </>
-                    )}
-
-                    <button
-                      type="button"
-                      onClick={() => handlePreviewVoice(v.id)}
-                      disabled={Boolean(previewingVoiceId) || isGenerating}
-                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-teal-800 dark:text-emerald-300 bg-teal-50 dark:bg-emerald-950/60 hover:bg-teal-100 dark:hover:bg-emerald-900/60 border border-teal-200 dark:border-emerald-800/70 disabled:opacity-50 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-                    >
-                      {isPreviewingThis ? (
-                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                      ) : (
-                        <Headphones className="w-3.5 h-3.5" />
-                      )}
-                      <span>{isPreviewingThis ? t.previewing : t.previewBtn}</span>
-                    </button>
-
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setVoicePersonaId(v.id);
-                        setGenderFilter("all");
-                        document.getElementById("studio")?.scrollIntoView({ behavior: "smooth" });
-                      }}
-                      className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                        isSelected
-                          ? "bg-teal-700 dark:bg-emerald-600 text-white"
-                          : "bg-slate-100 dark:bg-zinc-800 text-slate-700 dark:text-zinc-200 hover:bg-slate-200 dark:hover:bg-zinc-700"
-                      }`}
-                    >
-                      {isSelected ? t.selectedVoice : t.selectVoice}
-                    </button>
-                  </div>
-                </div>
-              );
-            })}
-          </div>
+                );
+              })}
+            </div>
+          )}
         </section>
 
         {/* Persistent Browser History */}
@@ -2306,14 +2932,43 @@ export default function App() {
             </div>
 
             {history.length > 0 && (
-              <button
-                type="button"
-                onClick={handleClearHistory}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-red-700 dark:text-red-300 bg-red-50 dark:bg-red-950/40 hover:bg-red-100 dark:hover:bg-red-950/70 border border-red-200 dark:border-red-900/60 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-              >
-                <Trash2 className="w-3.5 h-3.5" />
-                <span>{t.clearHistory}</span>
-              </button>
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="relative">
+                  <Search className="w-3.5 h-3.5 text-slate-400 dark:text-zinc-500 absolute start-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                  <input
+                    type="text"
+                    value={historySearch}
+                    onChange={(e) => setHistorySearch(e.target.value)}
+                    placeholder={t.historySearchPlaceholder}
+                    className="ps-8 pe-3 py-1.5 text-xs bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-700/30 dark:focus:ring-emerald-500/30 text-slate-900 dark:text-zinc-100 placeholder:text-slate-400 dark:placeholder:text-zinc-500 w-44 sm:w-52"
+                  />
+                </div>
+
+                <select
+                  aria-label={t.languageLabel}
+                  value={historyLangFilter}
+                  onChange={(e) =>
+                    setHistoryLangFilter(e.target.value as "all" | LanguageId)
+                  }
+                  className="px-2.5 py-1.5 text-xs bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 rounded-lg text-slate-700 dark:text-zinc-200 cursor-pointer"
+                >
+                  <option value="all">{t.genderAll}</option>
+                  {STUDIO_LANGUAGES.map((lang) => (
+                    <option key={lang.id} value={lang.id}>
+                      {lang.nativeName}
+                    </option>
+                  ))}
+                </select>
+
+                <button
+                  type="button"
+                  onClick={handleClearHistory}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-red-700 dark:text-red-300 bg-red-50 dark:bg-red-950/40 hover:bg-red-100 dark:hover:bg-red-950/70 border border-red-200 dark:border-red-900/60 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  <span>{t.clearHistory}</span>
+                </button>
+              </div>
             )}
           </div>
 
@@ -2321,9 +2976,13 @@ export default function App() {
             <div className="bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 rounded-xl p-8 text-center text-sm text-slate-500 dark:text-zinc-400">
               {t.historyEmpty}
             </div>
+          ) : filteredHistory.length === 0 ? (
+            <div className="bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 rounded-xl p-8 text-center text-sm text-slate-500 dark:text-zinc-400">
+              {t.historyNoMatches}
+            </div>
           ) : (
             <div className="bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 rounded-xl overflow-hidden divide-y divide-slate-200 dark:divide-zinc-800">
-              {history.map((item) => {
+              {filteredHistory.map((item) => {
                 const langMeta = STUDIO_LANGUAGES.find((l) => l.id === item.language);
                 const personaMeta = allVoices.find((v) => v.id === item.voicePersonaId);
                 const emoMeta = EMOTION_OPTIONS.find((e) => e.id === item.emotionId);
@@ -2454,6 +3113,16 @@ export default function App() {
         }}
         onSave={handleSaveCustomVoice}
         onTestPreview={handleTestCustomVoicePreview}
+      />
+
+      <PronunciationModal
+        isOpen={isPronunciationModalOpen}
+        uiLang={uiLang}
+        rules={pronunciationRules}
+        onClose={() => setIsPronunciationModalOpen(false)}
+        onAddRule={handleAddPronunciationRule}
+        onToggleRule={handleTogglePronunciationRule}
+        onDeleteRule={handleDeletePronunciationRule}
       />
     </div>
   );

@@ -7,6 +7,8 @@ import {
   normalizeEmotionId,
   normalizeLanguageId,
   normalizePaceId,
+  normalizePolishGoal,
+  polishScriptServer,
   previewVoiceServer,
   readOptionalString,
   sendRouteError,
@@ -40,6 +42,33 @@ async function startServer() {
       const result = await translateTextServer({
         text,
         targetLanguage: normalizeLanguageId(body.targetLanguage),
+        signal: controller.signal,
+      });
+
+      res.json(result);
+    } catch (err) {
+      sendRouteError(res, err);
+    }
+  });
+
+  app.post("/api/gemini/polish", async (req: Request, res: Response) => {
+    const controller = createRequestAbortController(res);
+    try {
+      const body = req.body && typeof req.body === "object" ? req.body : {};
+      const text = typeof body.text === "string" ? body.text : "";
+      if (!text.trim()) {
+        res.status(400).json({
+          error: "Please enter script text first.",
+          code: "API_ERROR",
+        });
+        return;
+      }
+
+      const result = await polishScriptServer({
+        text,
+        language: normalizeLanguageId(body.language),
+        emotion: normalizeEmotionId(body.emotion),
+        goal: normalizePolishGoal(body.goal),
         signal: controller.signal,
       });
 

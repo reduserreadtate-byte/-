@@ -77,6 +77,8 @@ async function postJson<TResponse>(
   return parsed;
 }
 
+export type ScriptPolishGoal = "pauses" | "documentary" | "diacritics";
+
 export async function translateTextClient(params: {
   text: string;
   targetLanguage: LanguageId;
@@ -91,6 +93,27 @@ export async function translateTextClient(params: {
     {
       text: params.text,
       targetLanguage: params.targetLanguage,
+    },
+    params.signal
+  );
+}
+
+export async function polishScriptClient(params: {
+  text: string;
+  language: LanguageId;
+  emotion: EmotionId;
+  goal: ScriptPolishGoal;
+  signal?: AbortSignal;
+}): Promise<{
+  polishedText: string;
+}> {
+  return postJson(
+    "/api/gemini/polish",
+    {
+      text: params.text,
+      language: params.language,
+      emotion: params.emotion,
+      goal: params.goal,
     },
     params.signal
   );
