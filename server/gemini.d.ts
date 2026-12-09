@@ -98,3 +98,48 @@ export declare function synthesizeSpeechServer(params: {
   audioBase64: string;
   modelUsed: string;
 }>;
+
+export type TranscribeMode = "clean" | "timestamps" | "speakers";
+
+export interface TranscribeSegment {
+  startSec: number;
+  speaker?: string;
+  text: string;
+}
+
+export declare function normalizeTranscribeMode(value: unknown): TranscribeMode;
+
+export declare function transcribeMediaServer(params: {
+  audioBase64: string;
+  mimeType?: string;
+  languageHint?: LanguageId | "auto";
+  mode?: TranscribeMode;
+  chunkOffsetSec?: number;
+  signal?: AbortSignal;
+}): Promise<{
+  text: string;
+  segments: TranscribeSegment[];
+}>;
+
+export interface SpeechTranslationItem {
+  languageId: LanguageId;
+  translatedText: string;
+  segments: TranscribeSegment[];
+}
+
+export declare function normalizeTargetLanguages(value: unknown): LanguageId[];
+
+export declare function translateSpeechMediaServer(params: {
+  audioBase64: string;
+  mimeType?: string;
+  sourceLanguageHint?: LanguageId | "auto";
+  targetLanguages: LanguageId[];
+  includeTimestamps?: boolean;
+  chunkOffsetSec?: number;
+  signal?: AbortSignal;
+}): Promise<{
+  sourceTranscript: string;
+  sourceSegments: TranscribeSegment[];
+  detectedSourceLanguage: string;
+  translations: SpeechTranslationItem[];
+}>;

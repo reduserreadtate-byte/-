@@ -1228,3 +1228,371 @@ Return ONLY a JSON object with "polishedText" containing the ready-to-read scrip
     rethrowNormalizedError(err);
   }
 }
+
+const ALLOWED_TRANSCRIBE_MIMES = new Set([
+  "audio/wav",
+  "audio/x-wav",
+  "audio/wave",
+  "audio/mpeg",
+  "audio/mp3",
+  "audio/mp4",
+  "audio/x-m4a",
+  "audio/m4a",
+  "audio/aac",
+  "audio/ogg",
+  "audio/opus",
+  "audio/webm",
+  "audio/flac",
+  "video/mp4",
+  "video/webm",
+  "video/quicktime",
+]);
+
+export const MAX_TRANSCRIBE_BASE64_CHARS = 5_500_000;
+
+export function normalizeTranscribeMode(value) {
+  if (value === "timestamps" || value === "speakers") {
+    return value;
+  }
+  return "clean";
+}
+
+function formatClockSec(totalSeconds) {
+  const safe = Math.max(0, Math.floor(totalSeconds));
+  const mins = Math.floor(safe / 60);
+  const secs = safe % 60;
+  return `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
+}
+
+function parseClockToSeconds(clockText) {
+  const parts = clockText.split(":").map((n) => Number.parseInt(n, 10));
+  if (parts.some((n) => !Number.isFinite(n) || n < 0)) return 0;
+  if (parts.length === 2) return parts[0] * 60 + parts[1];
+  if (parts.length === 3) return parts[0] * 3600 + parts[1] * 60 + parts[2];
+  return 0;
+}
+
+function parseTranscriptSegmentsFromText(rawText, offsetSec, mode) {
+  const lines = rawText
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+
+  const segments = [];
+  const shiftedLines = [];
+
+  for (const line of lines) {
+    const tsMatch = line.match(/^\[?(\d{1,2}:\d{2}(?::\d{2})?)\]?\s*(?:-|\|)?\s*(.+)$/);
+    if (tsMatch) {
+      const localSec = parseClockToSeconds(tsMatch[1]);
+      const absSec = Math.max(0, offsetSec + localSec);
+      const body = tsMatch[2].trim();
+      if (!body) continue;
+
+      const spkMatch = body.match(/^(Speaker\s*\d+|المتحدث\s*\d+|[^:]{1,24}):\s*(.+)$/i);
+      const speaker = spkMatch ? spkMatch[1].trim() : undefined;
+      const textOnly = spkMatch ? spkMatch[2].trim() : body;
+
+      segments.push({
+        startSec: absSec,
+        speaker,
+        text: textOnly,
+      });
+
+      shiftedLines.push(
+        mode === "timestamps"
+          ? `[${formatClockSec(absSec)}] ${speaker ? `${speaker}: ` : ""}${textOnly}`
+          : speaker
+          ? `${speaker}: ${textOnly}`
+          : textOnly
+      );
+    } else {
+      const spkMatch = line.match(/^(Speaker\s*\d+|المتحدث\s*\d+):\s*(.+)$/i);
+      if (spkMatch) {
+        segments.push({
+          startSec: Math.max(0, offsetSec),
+          speaker: spkMatch[1].trim(),
+          text: spkMatch[2].trim(),
+        });
+      }
+      shiftedLines.push(line);
+    }
+  }
+
+  return {
+    formattedText: shiftedLines.join("\n"),
+    segments,
+  };
+}
+
+export async function transcribeMediaServer(params) {
+  try {
+    const { ai, ttsAi } = getServerClients();
+    const cleanBase64 = typeof params.audioBase64 === "string" ? params.audioBase64.trim() : "";
+    if (!cleanBase64) {
+      throw new GeminiServerError({
+        message: "Media audio data is required for transcription.",
+        status: 400,
+        code: "API_ERROR",
+      });
+    }
+    if (cleanBase64.length > MAX_TRANSCRIBE_BASE64_CHARS) {
+      throw new GeminiServerError({
+        message: "Media chunk exceeds the maximum supported size.",
+        status: 413,
+        code: "API_ERROR",
+      });
+    }
+
+    const rawMime = (params.mimeType || "audio/wav").toLowerCase().split(";")[0].trim();
+    const mimeType = ALLOWED_TRANSCRIBE_MIMES.has(rawMime) ? rawMime : "audio/wav";
+    const mode = normalizeTranscribeMode(params.mode);
+    const offsetSec =
+      typeof params.chunkOffsetSec === "number" && Number.isFinite(params.chunkOffsetSec)
+        ? Math.max(0, params.chunkOffsetSec)
+        : 0;
+
+    const langHintLabel =
+      params.languageHint && params.languageHint !== "auto" && LANGUAGE_GUIDANCE[params.languageHint]
+        ? LANGUAGE_GUIDANCE[params.languageHint].label
+        : null;
+
+    const langPrompt = langHintLabel
+      ? `The primary spoken language is likely ${langHintLabel}, but transcribe accurately in whatever language is actually spoken.`
+      : "Detect the spoken language automatically and transcribe in its native script.";
+
+    let formatPrompt =
+      "Output ONLY the clean verbatim transcript text of all spoken words, punctuated naturally with paragraph breaks. Do not add intros, commentary, or descriptions of music/silence.";
+    if (mode === "timestamps") {
+      formatPrompt =
+        "Transcribe all spoken words verbatim grouped into short natural sentences or clauses, with one segment per line formatted strictly as `[MM:SS] spoken text` using elapsed time inside this clip (starting from [00:00]). Do not include intros or non-speech descriptions.";
+    } else if (mode === "speakers") {
+      formatPrompt =
+        "Transcribe all spoken words verbatim and distinguish speakers whenever the voice changes, formatting each turn on its own line as `Speaker 1: ...` and `Speaker 2: ...` (or `Speaker 3: ...` if needed). Do not add intros or non-speech notes.";
+    }
+
+    const mediaPart = {
+      inlineData: {
+        mimeType,
+        data: cleanBase64,
+      },
+    };
+    const promptPart = {
+      text: `${langPrompt}\n${formatPrompt}`,
+    };
+
+    const callHydrogenFallback = () =>
+      withRetry(
+        () =>
+          ai.models.generateContent({
+            model: "gemini-4-hydrogen",
+            contents: { parts: [mediaPart, promptPart] },
+            config: {
+              abortSignal: params.signal,
+              thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+            },
+          }),
+        params.signal
+      );
+
+    let response;
+    if (isModelOnQuotaCooldown("gemini-3.5-transcribe") || mimeType.startsWith("video/")) {
+      response = await callHydrogenFallback();
+    } else {
+      try {
+        // Specialized transcription model runs on v1beta in @google/genai 3.x
+        response = await withRetry(
+          () =>
+            ttsAi.models.generateContent({
+              model: "gemini-3.5-transcribe",
+              contents: { parts: [mediaPart, promptPart] },
+              config: {
+                abortSignal: params.signal,
+              },
+            }),
+          params.signal
+        );
+      } catch (err) {
+        if (params.signal?.aborted || (err instanceof DOMException && err.name === "AbortError")) {
+          throw new DOMException("Aborted", "AbortError");
+        }
+        const parsed = extractErrorDetails(err);
+        const isNotFoundOrUnsupported =
+          parsed.status === 404 ||
+          parsed.status === 400 ||
+          /not found|not supported|ListModels/i.test(parsed.message);
+
+        if (parsed.isQuotaError || isNotFoundOrUnsupported) {
+          markModelQuotaCooldown("gemini-3.5-transcribe", parsed.isDailyQuota || isNotFoundOrUnsupported);
+          response = await callHydrogenFallback();
+        } else {
+          throw err;
+        }
+      }
+    }
+
+    const rawOutput = (response.text ?? "").trim();
+    if (!rawOutput) {
+      return {
+        text: "",
+        segments: [],
+      };
+    }
+
+    if (mode === "timestamps" || mode === "speakers") {
+      const parsedOut = parseTranscriptSegmentsFromText(rawOutput, offsetSec, mode);
+      return {
+        text: parsedOut.formattedText || rawOutput,
+        segments: parsedOut.segments,
+      };
+    }
+
+    return {
+      text: rawOutput,
+      segments: [],
+    };
+  } catch (err) {
+    rethrowNormalizedError(err);
+  }
+}
+
+export function normalizeTargetLanguages(value) {
+  if (!Array.isArray(value)) return ["english"];
+  const unique = [];
+  for (const item of value) {
+    if (typeof item === "string" && item in LANGUAGE_GUIDANCE && !unique.includes(item)) {
+      unique.push(item);
+    }
+    if (unique.length >= 12) break;
+  }
+  return unique.length > 0 ? unique : ["english"];
+}
+
+export async function translateSpeechMediaServer(params) {
+  try {
+    const { ai } = getServerClients();
+    const targetLanguages = normalizeTargetLanguages(params.targetLanguages);
+    const includeTimestamps = Boolean(params.includeTimestamps);
+    const offsetSec =
+      typeof params.chunkOffsetSec === "number" && Number.isFinite(params.chunkOffsetSec)
+        ? Math.max(0, params.chunkOffsetSec)
+        : 0;
+
+    const transcriptResult = await transcribeMediaServer({
+      audioBase64: params.audioBase64,
+      mimeType: params.mimeType,
+      languageHint: params.sourceLanguageHint ?? "auto",
+      mode: includeTimestamps ? "timestamps" : "clean",
+      chunkOffsetSec: offsetSec,
+      signal: params.signal,
+    });
+
+    const sourceTranscript = (transcriptResult.text ?? "").trim();
+    if (!sourceTranscript) {
+      return {
+        sourceTranscript: "",
+        sourceSegments: [],
+        detectedSourceLanguage: "",
+        translations: targetLanguages.map((langId) => ({
+          languageId: langId,
+          translatedText: "",
+          segments: [],
+        })),
+      };
+    }
+
+    const targetsList = targetLanguages
+      .map((langId) => `- "${langId}": ${LANGUAGE_GUIDANCE[langId].label}`)
+      .join("\n");
+
+    const prompt = `You are a professional voice-over and subtitling translator.
+Translate the following spoken transcript naturally and idiomatically into ALL requested target languages below using each language's native script.
+${
+  includeTimestamps
+    ? "CRITICAL: Preserve every leading timestamp token like `[MM:SS]` verbatim at the start of each corresponding line in every translation."
+    : "Preserve natural sentence flow and paragraph breaks."
+}
+
+Target languages (return one object per exact languageId):
+${targetsList}
+
+Source transcript:
+${sourceTranscript}`;
+
+    const response = await withRetry(
+      () =>
+        ai.models.generateContent({
+          model: "gemini-4-hydrogen",
+          contents: prompt,
+          config: {
+            abortSignal: params.signal,
+            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+            responseMimeType: "application/json",
+            responseSchema: {
+              type: Type.OBJECT,
+              properties: {
+                detectedSourceLanguage: {
+                  type: Type.STRING,
+                  description: "Detected name of the spoken source language.",
+                },
+                translations: {
+                  type: Type.ARRAY,
+                  items: {
+                    type: Type.OBJECT,
+                    properties: {
+                      languageId: {
+                        type: Type.STRING,
+                        description: "Exact languageId from the requested target languages list.",
+                      },
+                      translatedText: {
+                        type: Type.STRING,
+                        description: "Complete natural translation in the target script.",
+                      },
+                    },
+                    required: ["languageId", "translatedText"],
+                  },
+                },
+              },
+              required: ["detectedSourceLanguage", "translations"],
+            },
+          },
+        }),
+      params.signal
+    );
+
+    const rawJson = (response.text ?? "{}").trim();
+    const parsedJson = JSON.parse(rawJson);
+    const returnedMap = new Map();
+    if (Array.isArray(parsedJson.translations)) {
+      for (const entry of parsedJson.translations) {
+        if (entry && typeof entry.languageId === "string" && typeof entry.translatedText === "string") {
+          returnedMap.set(entry.languageId, entry.translatedText.trim());
+        }
+      }
+    }
+
+    const translations = targetLanguages.map((langId) => {
+      const translatedText = returnedMap.get(langId) ?? "";
+      const segments = includeTimestamps && translatedText
+        ? parseTranscriptSegmentsFromText(translatedText, 0, "timestamps").segments
+        : [];
+      return {
+        languageId: langId,
+        translatedText,
+        segments,
+      };
+    });
+
+    return {
+      sourceTranscript,
+      sourceSegments: transcriptResult.segments ?? [],
+      detectedSourceLanguage:
+        typeof parsedJson.detectedSourceLanguage === "string"
+          ? parsedJson.detectedSourceLanguage
+          : "",
+      translations,
+    };
+  } catch (err) {
+    rethrowNormalizedError(err);
+  }
+}

@@ -188,3 +188,69 @@ export async function synthesizeSpeechClient(params: {
     params.signal
   );
 }
+
+export type TranscribeMode = "clean" | "timestamps" | "speakers";
+
+export interface TranscribeSegment {
+  startSec: number;
+  speaker?: string;
+  text: string;
+}
+
+export async function transcribeMediaClient(params: {
+  audioBase64: string;
+  mimeType: string;
+  languageHint: LanguageId | "auto";
+  mode: TranscribeMode;
+  chunkOffsetSec?: number;
+  signal?: AbortSignal;
+}): Promise<{
+  text: string;
+  segments: TranscribeSegment[];
+}> {
+  return postJson(
+    "/api/gemini/transcribe",
+    {
+      audioBase64: params.audioBase64,
+      mimeType: params.mimeType,
+      languageHint: params.languageHint,
+      mode: params.mode,
+      chunkOffsetSec: params.chunkOffsetSec ?? 0,
+    },
+    params.signal
+  );
+}
+
+export interface SpeechTranslationItem {
+  languageId: LanguageId;
+  translatedText: string;
+  segments: TranscribeSegment[];
+}
+
+export async function translateSpeechMediaClient(params: {
+  audioBase64: string;
+  mimeType: string;
+  sourceLanguageHint: LanguageId | "auto";
+  targetLanguages: LanguageId[];
+  includeTimestamps?: boolean;
+  chunkOffsetSec?: number;
+  signal?: AbortSignal;
+}): Promise<{
+  sourceTranscript: string;
+  sourceSegments: TranscribeSegment[];
+  detectedSourceLanguage: string;
+  translations: SpeechTranslationItem[];
+}> {
+  return postJson(
+    "/api/gemini/speech-translate",
+    {
+      audioBase64: params.audioBase64,
+      mimeType: params.mimeType,
+      sourceLanguageHint: params.sourceLanguageHint,
+      targetLanguages: params.targetLanguages,
+      includeTimestamps: Boolean(params.includeTimestamps),
+      chunkOffsetSec: params.chunkOffsetSec ?? 0,
+    },
+    params.signal
+  );
+}

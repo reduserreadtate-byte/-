@@ -15,6 +15,7 @@ import {
   Copy,
   Download,
   Eraser,
+  FileAudio,
   FileUp,
   Globe,
   Headphones,
@@ -42,6 +43,8 @@ import {
 import { AudioPlayerCard } from "./components/AudioPlayerCard";
 import { CustomVoiceModal } from "./components/CustomVoiceModal";
 import { PronunciationModal } from "./components/PronunciationModal";
+import { SpeechTranslateModal } from "./components/SpeechTranslateModal";
+import { TranscribeModal } from "./components/TranscribeModal";
 import {
   ACOUSTIC_SPACE_OPTIONS,
   CHUNK_SIZE_CHARS,
@@ -242,6 +245,9 @@ export default function App() {
     loadPronunciationRules()
   );
   const [isPronunciationModalOpen, setIsPronunciationModalOpen] = useState<boolean>(false);
+  const [isTranscribeModalOpen, setIsTranscribeModalOpen] = useState<boolean>(false);
+  const [isSpeechTranslateModalOpen, setIsSpeechTranslateModalOpen] =
+    useState<boolean>(false);
   const [showPolishBar, setShowPolishBar] = useState<boolean>(false);
   const [polishGoal, setPolishGoal] = useState<ScriptPolishGoal>("pauses");
   const [isPolishing, setIsPolishing] = useState<boolean>(false);
@@ -1809,6 +1815,24 @@ export default function App() {
                       <span aria-hidden="true">·</span>
                       <button
                         type="button"
+                        onClick={() => setIsSpeechTranslateModalOpen(true)}
+                        className="inline-flex items-center gap-1 text-teal-700 dark:text-emerald-400 hover:underline font-medium transition-colors cursor-pointer whitespace-nowrap shrink-0"
+                      >
+                        <Languages className="w-3.5 h-3.5" />
+                        <span>{t.speechTransBtn}</span>
+                      </button>
+                      <span aria-hidden="true">·</span>
+                      <button
+                        type="button"
+                        onClick={() => setIsTranscribeModalOpen(true)}
+                        className="inline-flex items-center gap-1 text-teal-700 dark:text-emerald-400 hover:underline font-medium transition-colors cursor-pointer whitespace-nowrap shrink-0"
+                      >
+                        <FileAudio className="w-3.5 h-3.5" />
+                        <span>{t.transcribeBtn}</span>
+                      </button>
+                      <span aria-hidden="true">·</span>
+                      <button
+                        type="button"
                         onClick={() => scriptFileInputRef.current?.click()}
                         className="inline-flex items-center gap-1 hover:text-slate-900 dark:hover:text-zinc-100 transition-colors cursor-pointer whitespace-nowrap shrink-0"
                       >
@@ -3123,6 +3147,45 @@ export default function App() {
         onAddRule={handleAddPronunciationRule}
         onToggleRule={handleTogglePronunciationRule}
         onDeleteRule={handleDeletePronunciationRule}
+      />
+
+      <TranscribeModal
+        isOpen={isTranscribeModalOpen}
+        uiLang={uiLang}
+        defaultLanguage={language}
+        onClose={() => setIsTranscribeModalOpen(false)}
+        onApplyToEditor={(extracted) => {
+          pushUndoSnapshot();
+          setImportNotice(null);
+          setText(extracted.slice(0, MAX_CHAR_LIMIT));
+        }}
+        onApplyDialogue={(s1, s2) => {
+          pushUndoSnapshot();
+          setImportNotice(null);
+          setMode("dialogue");
+          setText(s1.slice(0, MAX_CHAR_LIMIT));
+          setSpeaker2Text(s2.slice(0, MAX_CHAR_LIMIT));
+        }}
+        onSendToTranslator={(extracted) => {
+          setTranslationEnabled(true);
+          setSourceDraft(extracted.slice(0, MAX_CHAR_LIMIT));
+        }}
+        formatApiError={formatApiError}
+      />
+
+      <SpeechTranslateModal
+        isOpen={isSpeechTranslateModalOpen}
+        uiLang={uiLang}
+        defaultTargetLanguage={language}
+        onClose={() => setIsSpeechTranslateModalOpen(false)}
+        onDubTranslationInStudio={(targetLangId, cleanText) => {
+          pushUndoSnapshot();
+          setImportNotice(null);
+          setLanguage(targetLangId);
+          setMode("single");
+          setText(cleanText.slice(0, MAX_CHAR_LIMIT));
+        }}
+        formatApiError={formatApiError}
       />
     </div>
   );
