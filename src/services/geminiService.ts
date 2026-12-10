@@ -1,6 +1,10 @@
 import type { EmotionId, LanguageId, PaceId } from "../data/studioPresets";
 
-export type GeminiErrorCode = "MISSING_API_KEY" | "QUOTA_EXCEEDED" | "API_ERROR";
+export type GeminiErrorCode =
+  | "MISSING_API_KEY"
+  | "QUOTA_EXCEEDED"
+  | "INVALID_RESPONSE"
+  | "API_ERROR";
 
 export class GeminiClientError extends Error {
   status: number;
@@ -25,6 +29,37 @@ interface ApiErrorPayload {
   error?: string;
   code?: GeminiErrorCode;
   retryAfter?: string;
+  upstreamStatus?: number;
+}
+
+function isHtmlLikeResponse(contentType: string, bodyText: string): boolean {
+  const ct = contentType.toLowerCase();
+  if (ct.includes("text/html") || ct.includes("application/xhtml")) {
+    return true;
+  }
+  const trimmed = bodyText.trimStart();
+  return (
+    /^<!doctype\s+html/i.test(trimmed) ||
+    /^<html[\s>]/i.test(trimmed) ||
+    /^<head[\s>]/i.test(trimmed)
+  );
+}
+
+async function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) {
+    throw new DOMException("Aborted", "AbortError");
+  }
+  await new Promise<void>((resolve, reject) => {
+    const timer = window.setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      window.clearTimeout(timer);
+      reject(new DOMException("Aborted", "AbortError"));
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
 }
 
 async function postJson<TResponse>(
@@ -32,49 +67,111 @@ async function postJson<TResponse>(
   payload: unknown,
   signal?: AbortSignal
 ): Promise<TResponse> {
-  const response = await fetch(url, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify(payload),
-    signal,
-  });
+  const maxAttempts = 3;
 
-  const rawText = await response.text();
-  let parsed: (TResponse & ApiErrorPayload) | null = null;
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    const response = await fetch(url, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "application/json",
+      },
+      credentials: "same-origin",
+      body: JSON.stringify(payload),
+      signal,
+    });
 
-  if (rawText) {
-    try {
-      parsed = JSON.parse(rawText) as TResponse & ApiErrorPayload;
-    } catch {
+    const contentType = response.headers.get("content-type") || "";
+    const rawText = await response.text();
+    const looksLikeHtml = isHtmlLikeResponse(contentType, rawText);
+    let parsed: (TResponse & ApiErrorPayload) | null = null;
+
+    if (rawText.trim() && !looksLikeHtml) {
+      try {
+        parsed = JSON.parse(rawText) as TResponse & ApiErrorPayload;
+      } catch {
+        parsed = null;
+      }
+    }
+
+    const isTransientGateway =
+      response.status === 502 || response.status === 503 || response.status === 504;
+    const isInvalidOkBody = response.ok && (!parsed || typeof parsed !== "object");
+
+    if (
+      attempt < maxAttempts - 1 &&
+      !signal?.aborted &&
+      (isTransientGateway || isInvalidOkBody || looksLikeHtml)
+    ) {
+      await sleepWithAbort(attempt === 0 ? 850 : 1500, signal);
+      if (looksLikeHtml) {
+        try {
+          await fetch("/api/health", {
+            method: "GET",
+            credentials: "same-origin",
+            cache: "no-store",
+            signal,
+          });
+        } catch (healthErr) {
+          if (healthErr instanceof DOMException && healthErr.name === "AbortError") {
+            throw healthErr;
+          }
+        }
+      }
+      continue;
+    }
+
+    if (parsed && typeof parsed === "object") {
+      const effectiveStatus =
+        typeof parsed.upstreamStatus === "number"
+          ? parsed.upstreamStatus
+          : response.status;
       if (!response.ok) {
         throw new GeminiClientError({
-          message: rawText.slice(0, 200) || `Request failed (${response.status}).`,
-          status: response.status,
-          code: response.status === 429 ? "QUOTA_EXCEEDED" : "API_ERROR",
+          message: parsed.error || `Request failed (${effectiveStatus}).`,
+          status: effectiveStatus,
+          code:
+            parsed.code ||
+            (effectiveStatus === 429 ? "QUOTA_EXCEEDED" : "API_ERROR"),
+          retryAfter: parsed.retryAfter,
         });
       }
+      return parsed;
+    }
+
+    if (!response.ok) {
+      const cleanFallback = looksLikeHtml
+        ? response.status === 413
+          ? "Request payload exceeds the maximum allowed size."
+          : response.status === 504
+          ? "The server timed out while processing this request."
+          : `Request failed (${response.status}).`
+        : rawText.trim().slice(0, 200) || `Request failed (${response.status}).`;
+
       throw new GeminiClientError({
-        message: "Received an invalid response from the server.",
-        status: 502,
-        code: "API_ERROR",
+        message: cleanFallback,
+        status: response.status,
+        code:
+          response.status === 429
+            ? "QUOTA_EXCEEDED"
+            : looksLikeHtml
+            ? "INVALID_RESPONSE"
+            : "API_ERROR",
       });
     }
-  }
 
-  if (!response.ok || !parsed) {
     throw new GeminiClientError({
-      message: parsed?.error || `Request failed (${response.status}).`,
-      status: response.status,
-      code:
-        parsed?.code ||
-        (response.status === 429 ? "QUOTA_EXCEEDED" : "API_ERROR"),
-      retryAfter: parsed?.retryAfter,
+      message: "Received an invalid response from the server.",
+      status: 502,
+      code: "INVALID_RESPONSE",
     });
   }
 
-  return parsed;
+  throw new GeminiClientError({
+    message: "Received an invalid response from the server.",
+    status: 502,
+    code: "INVALID_RESPONSE",
+  });
 }
 
 export type ScriptPolishGoal = "pauses" | "documentary" | "diacritics";
@@ -221,35 +318,88 @@ export async function transcribeMediaClient(params: {
   );
 }
 
-export interface SpeechTranslationItem {
-  languageId: LanguageId;
+export interface VideoTranslatedSegment {
+  id: string;
+  startSec: number;
+  endSec: number;
+  originalText: string;
   translatedText: string;
-  segments: TranscribeSegment[];
 }
 
-export async function translateSpeechMediaClient(params: {
+export async function translateLiveVideoAudioClient(params: {
   audioBase64: string;
   mimeType: string;
-  sourceLanguageHint: LanguageId | "auto";
-  targetLanguages: LanguageId[];
-  includeTimestamps?: boolean;
-  chunkOffsetSec?: number;
+  targetLanguageLabel: string;
+  batchStartSec: number;
+  batchEndSec: number;
   signal?: AbortSignal;
 }): Promise<{
-  sourceTranscript: string;
-  sourceSegments: TranscribeSegment[];
   detectedSourceLanguage: string;
-  translations: SpeechTranslationItem[];
+  segments: Array<{
+    startSec: number;
+    endSec: number;
+    originalText: string;
+    translatedText: string;
+  }>;
 }> {
   return postJson(
-    "/api/gemini/speech-translate",
+    "/api/gemini/video-live-translate",
     {
+      action: "live-batch",
       audioBase64: params.audioBase64,
       mimeType: params.mimeType,
-      sourceLanguageHint: params.sourceLanguageHint,
-      targetLanguages: params.targetLanguages,
-      includeTimestamps: Boolean(params.includeTimestamps),
+      targetLanguageLabel: params.targetLanguageLabel,
+      batchStartSec: params.batchStartSec,
+      batchEndSec: params.batchEndSec,
+    },
+    params.signal
+  );
+}
+
+export async function analyzeHighAccuracyVideoClient(params: {
+  audioBase64: string;
+  mimeType: string;
+  targetLanguageLabel: string;
+  chunkOffsetSec?: number;
+  chunkDurationSec?: number;
+  signal?: AbortSignal;
+}): Promise<{
+  detectedSourceLanguage: string;
+  segments: Array<{
+    startSec: number;
+    endSec: number;
+    originalText: string;
+    translatedText: string;
+  }>;
+}> {
+  return postJson(
+    "/api/gemini/video-live-translate",
+    {
+      action: "high-accuracy",
+      audioBase64: params.audioBase64,
+      mimeType: params.mimeType,
+      targetLanguageLabel: params.targetLanguageLabel,
       chunkOffsetSec: params.chunkOffsetSec ?? 0,
+      chunkDurationSec: params.chunkDurationSec ?? 0,
+    },
+    params.signal
+  );
+}
+
+export async function retranslateVideoSegmentsClient(params: {
+  segments: Array<{ id: string; originalText: string }>;
+  targetLanguageLabel: string;
+  signal?: AbortSignal;
+}): Promise<{
+  detectedSourceLanguage: string;
+  translations: Array<{ id: string; translatedText: string }>;
+}> {
+  return postJson(
+    "/api/gemini/video-live-translate",
+    {
+      action: "retranslate-segments",
+      segments: params.segments,
+      targetLanguageLabel: params.targetLanguageLabel,
     },
     params.signal
   );

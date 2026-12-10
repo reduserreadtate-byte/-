@@ -1,22 +1,23 @@
 import "dotenv/config";
-import express, { type Request, type Response } from "express";
+import express, { type NextFunction, type Request, type Response } from "express";
+import fs from "node:fs";
 import path from "node:path";
-import { createServer as createViteServer } from "vite";
 import {
+  analyzeHighAccuracyVideoServer,
   createRequestAbortController,
   normalizeEmotionId,
   normalizeLanguageId,
   normalizePaceId,
   normalizePolishGoal,
-  normalizeTargetLanguages,
   normalizeTranscribeMode,
   polishScriptServer,
   previewVoiceServer,
   readOptionalString,
+  retranslateVideoSegmentsServer,
   sendRouteError,
   synthesizeSpeechServer,
   transcribeMediaServer,
-  translateSpeechMediaServer,
+  translateLiveVideoAudioServer,
   translateTextServer,
 } from "./server/gemini.mjs";
 
@@ -24,7 +25,8 @@ const PORT = Number(process.env.PORT) || 3000;
 
 async function startServer() {
   const app = express();
-  app.use(express.json({ limit: "6mb" }));
+  app.set("trust proxy", 1);
+  app.use(express.json({ limit: "12mb" }));
 
   app.get("/api/health", (_req: Request, res: Response) => {
     res.json({ ok: true });
@@ -180,38 +182,85 @@ async function startServer() {
     }
   });
 
-  app.post("/api/gemini/speech-translate", async (req: Request, res: Response) => {
+  app.post("/api/gemini/video-live-translate", async (req: Request, res: Response) => {
     const controller = createRequestAbortController(res);
     try {
       const body = req.body && typeof req.body === "object" ? req.body : {};
+      const targetLanguageLabel =
+        readOptionalString(body.targetLanguageLabel, 80)?.trim() || "Arabic";
+      const action =
+        body.action === "high-accuracy"
+          ? "high-accuracy"
+          : body.action === "retranslate-segments"
+          ? "retranslate-segments"
+          : "live-batch";
+
+      if (action === "retranslate-segments") {
+        const segments = Array.isArray(body.segments) ? body.segments : [];
+        if (segments.length === 0) {
+          res.status(400).json({
+            error: "At least one speech segment is required for translation.",
+            code: "API_ERROR",
+          });
+          return;
+        }
+        const result = await retranslateVideoSegmentsServer({
+          segments,
+          targetLanguageLabel,
+          signal: controller.signal,
+        });
+        res.json(result);
+        return;
+      }
+
       const audioBase64 = typeof body.audioBase64 === "string" ? body.audioBase64 : "";
       if (!audioBase64.trim()) {
         res.status(400).json({
-          error: "Media audio data is required for speech translation.",
+          error: "Video audio data is required.",
           code: "API_ERROR",
         });
         return;
       }
 
-      const rawSource =
-        typeof body.sourceLanguageHint === "string" ? body.sourceLanguageHint : "auto";
-      const sourceLanguageHint =
-        rawSource === "auto" ? "auto" : normalizeLanguageId(rawSource);
-      const chunkOffsetSec =
-        typeof body.chunkOffsetSec === "number" && Number.isFinite(body.chunkOffsetSec)
-          ? body.chunkOffsetSec
-          : 0;
+      if (action === "high-accuracy") {
+        const chunkOffsetSec =
+          typeof body.chunkOffsetSec === "number" && Number.isFinite(body.chunkOffsetSec)
+            ? body.chunkOffsetSec
+            : 0;
+        const chunkDurationSec =
+          typeof body.chunkDurationSec === "number" && Number.isFinite(body.chunkDurationSec)
+            ? body.chunkDurationSec
+            : 0;
 
-      const result = await translateSpeechMediaServer({
+        const result = await analyzeHighAccuracyVideoServer({
+          audioBase64,
+          mimeType: readOptionalString(body.mimeType, 80),
+          targetLanguageLabel,
+          chunkOffsetSec,
+          chunkDurationSec,
+          signal: controller.signal,
+        });
+        res.json(result);
+        return;
+      }
+
+      const batchStartSec =
+        typeof body.batchStartSec === "number" && Number.isFinite(body.batchStartSec)
+          ? body.batchStartSec
+          : 0;
+      const batchEndSec =
+        typeof body.batchEndSec === "number" && Number.isFinite(body.batchEndSec)
+          ? body.batchEndSec
+          : batchStartSec + 4;
+
+      const result = await translateLiveVideoAudioServer({
         audioBase64,
         mimeType: readOptionalString(body.mimeType, 80),
-        sourceLanguageHint,
-        targetLanguages: normalizeTargetLanguages(body.targetLanguages),
-        includeTimestamps: body.includeTimestamps === true,
-        chunkOffsetSec,
+        targetLanguageLabel,
+        batchStartSec,
+        batchEndSec,
         signal: controller.signal,
       });
-
       res.json(result);
     } catch (err) {
       sendRouteError(res, err);
@@ -222,17 +271,56 @@ async function startServer() {
     res.status(404).json({ error: "API route not found.", code: "API_ERROR" });
   });
 
-  if (process.env.NODE_ENV !== "production") {
+  // Always return JSON (never Express default HTML) for /api/* middleware/parser errors
+  app.use((err: unknown, req: Request, res: Response, next: NextFunction) => {
+    if (res.headersSent) {
+      next(err);
+      return;
+    }
+    if (req.path.startsWith("/api/") || req.originalUrl.startsWith("/api/")) {
+      const e = err as {
+        status?: number;
+        statusCode?: number;
+        type?: string;
+        message?: string;
+      };
+      const rawStatus =
+        e?.type === "entity.too.large"
+          ? 413
+          : e?.statusCode || e?.status || 400;
+      const safeStatus =
+        rawStatus === 403
+          ? 400
+          : rawStatus >= 502 && rawStatus <= 504
+          ? 500
+          : rawStatus;
+      const message =
+        e?.type === "entity.too.large"
+          ? "Request payload exceeds the maximum allowed size."
+          : e?.message || "Invalid request payload.";
+      res.status(safeStatus).json({
+        error: message,
+        code: "API_ERROR",
+        ...(safeStatus !== rawStatus ? { upstreamStatus: rawStatus } : {}),
+      });
+      return;
+    }
+    next(err);
+  });
+
+  const distPath = path.resolve(process.cwd(), "dist");
+  const distIndexPath = path.join(distPath, "index.html");
+  if (process.env.NODE_ENV !== "production" || !fs.existsSync(distIndexPath)) {
+    const { createServer: createViteServer } = await import("vite");
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: "spa",
     });
     app.use(vite.middlewares);
   } else {
-    const distPath = path.resolve(process.cwd(), "dist");
     app.use(express.static(distPath));
     app.get("*", (_req: Request, res: Response) => {
-      res.sendFile(path.join(distPath, "index.html"));
+      res.sendFile(distIndexPath);
     });
   }
 

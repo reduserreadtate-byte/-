@@ -43,8 +43,8 @@ import {
 import { AudioPlayerCard } from "./components/AudioPlayerCard";
 import { CustomVoiceModal } from "./components/CustomVoiceModal";
 import { PronunciationModal } from "./components/PronunciationModal";
-import { SpeechTranslateModal } from "./components/SpeechTranslateModal";
 import { TranscribeModal } from "./components/TranscribeModal";
+import { LiveVideoTranslateSection } from "./components/LiveVideoTranslateSection";
 import {
   ACOUSTIC_SPACE_OPTIONS,
   CHUNK_SIZE_CHARS,
@@ -246,8 +246,6 @@ export default function App() {
   );
   const [isPronunciationModalOpen, setIsPronunciationModalOpen] = useState<boolean>(false);
   const [isTranscribeModalOpen, setIsTranscribeModalOpen] = useState<boolean>(false);
-  const [isSpeechTranslateModalOpen, setIsSpeechTranslateModalOpen] =
-    useState<boolean>(false);
   const [showPolishBar, setShowPolishBar] = useState<boolean>(false);
   const [polishGoal, setPolishGoal] = useState<ScriptPolishGoal>("pauses");
   const [isPolishing, setIsPolishing] = useState<boolean>(false);
@@ -971,10 +969,17 @@ export default function App() {
         /RESOURCE_EXHAUSTED|quota|rate limit/i.test(err.message);
 
       if (isQuota) {
-        const waitNote = err.retryAfter ? ` (${err.retryAfter})` : "";
+        const rawWait = err.retryAfter?.trim() || "";
+        const secMatch = rawWait.match(/^(\d+)\s*s$/i);
+        const formattedWait = secMatch
+          ? uiLang === "ar"
+            ? `${secMatch[1]} ثانية`
+            : `${secMatch[1]}s`
+          : rawWait;
+        const waitNote = formattedWait ? ` (${formattedWait})` : "";
         const isDailyQuota =
           /PerDay|FreeTier|retry in \d+h/i.test(err.message) ||
-          (err.retryAfter ? /\d+h/i.test(err.retryAfter) : false);
+          (rawWait ? /\d+h/i.test(rawWait) : false);
 
         if (isDailyQuota) {
           return uiLang === "ar"
@@ -995,6 +1000,15 @@ export default function App() {
         return uiLang === "ar"
           ? "مفتاح Gemini API غير صالح أو يفتقر للصلاحيات المطلوبة. يرجى مراجعته في لوحة Settings > Secrets."
           : "Gemini API key is invalid or missing permissions. Please check it in Settings > Secrets.";
+      }
+
+      if (
+        err.code === "INVALID_RESPONSE" ||
+        /Received an invalid response from the server/i.test(err.message)
+      ) {
+        return uiLang === "ar"
+          ? "استجاب الخادم بصيغة غير صالحة أو أُعيد توجيه الطلب مؤقتاً. يرجى تحديث الصفحة والمحاولة مجدداً."
+          : "The server returned an unexpected non-JSON response. Please refresh the page and try again.";
       }
 
       return err.message || fallback;
@@ -1439,6 +1453,12 @@ export default function App() {
               {t.navStudio}
             </a>
             <a
+              href="#video-live-translate"
+              className="hover:text-slate-900 dark:hover:text-zinc-100 hover:underline underline-offset-4 transition-colors whitespace-nowrap shrink-0"
+            >
+              {t.navVideoTranslate}
+            </a>
+            <a
               href="#examples"
               className="hover:text-slate-900 dark:hover:text-zinc-100 hover:underline underline-offset-4 transition-colors whitespace-nowrap shrink-0"
             >
@@ -1811,15 +1831,6 @@ export default function App() {
                       >
                         <Search className="w-3.5 h-3.5" />
                         <span>{t.findReplaceBtn}</span>
-                      </button>
-                      <span aria-hidden="true">·</span>
-                      <button
-                        type="button"
-                        onClick={() => setIsSpeechTranslateModalOpen(true)}
-                        className="inline-flex items-center gap-1 text-teal-700 dark:text-emerald-400 hover:underline font-medium transition-colors cursor-pointer whitespace-nowrap shrink-0"
-                      >
-                        <Languages className="w-3.5 h-3.5" />
-                        <span>{t.speechTransBtn}</span>
                       </button>
                       <span aria-hidden="true">·</span>
                       <button
@@ -2714,6 +2725,25 @@ export default function App() {
           </div>
         </section>
 
+        <LiveVideoTranslateSection
+          uiLang={uiLang}
+          defaultTargetLanguage={language}
+          formatApiError={formatApiError}
+          onSendToVoiceStudio={(targetLang, scriptText) => {
+            pushUndoSnapshot();
+            setImportNotice(null);
+            setLanguage(targetLang);
+            setMode("single");
+            if (scriptText.length > MAX_CHAR_LIMIT) {
+              setText(scriptText.slice(0, MAX_CHAR_LIMIT));
+              setImportNotice(t.importTruncatedNotice);
+            } else {
+              setText(scriptText);
+            }
+            document.getElementById("studio")?.scrollIntoView({ behavior: "smooth" });
+          }}
+        />
+
         {/* Global Sample Scripts */}
         <section
           id="examples"
@@ -3169,21 +3199,6 @@ export default function App() {
         onSendToTranslator={(extracted) => {
           setTranslationEnabled(true);
           setSourceDraft(extracted.slice(0, MAX_CHAR_LIMIT));
-        }}
-        formatApiError={formatApiError}
-      />
-
-      <SpeechTranslateModal
-        isOpen={isSpeechTranslateModalOpen}
-        uiLang={uiLang}
-        defaultTargetLanguage={language}
-        onClose={() => setIsSpeechTranslateModalOpen(false)}
-        onDubTranslationInStudio={(targetLangId, cleanText) => {
-          pushUndoSnapshot();
-          setImportNotice(null);
-          setLanguage(targetLangId);
-          setMode("single");
-          setText(cleanText.slice(0, MAX_CHAR_LIMIT));
         }}
         formatApiError={formatApiError}
       />

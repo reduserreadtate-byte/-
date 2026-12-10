@@ -21,7 +21,7 @@ export default async function handler(
 
   const controller = createRequestAbortController(res);
   try {
-    const body = await readJsonBody(req, 6 * 1024 * 1024);
+    const body = await readJsonBody(req, 10 * 1024 * 1024);
     const audioBase64 = typeof body.audioBase64 === "string" ? body.audioBase64 : "";
     if (!audioBase64.trim()) {
       sendJson(res, 400, {

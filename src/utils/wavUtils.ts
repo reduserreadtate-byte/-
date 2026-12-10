@@ -141,11 +141,11 @@ export function base64ToUint8Array(base64: string): Uint8Array {
 }
 
 export function uint8ArrayToBase64(bytes: Uint8Array): string {
-  const sliceSize = 0x8000;
+  const sliceSize = 0x4000;
   const parts: string[] = [];
   for (let i = 0; i < bytes.length; i += sliceSize) {
     const sub = bytes.subarray(i, Math.min(i + sliceSize, bytes.length));
-    parts.push(String.fromCharCode.apply(null, Array.from(sub)));
+    parts.push(String.fromCharCode.apply(null, sub as unknown as number[]));
   }
   return btoa(parts.join(""));
 }

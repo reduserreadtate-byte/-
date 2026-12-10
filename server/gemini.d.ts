@@ -121,25 +121,44 @@ export declare function transcribeMediaServer(params: {
   segments: TranscribeSegment[];
 }>;
 
-export interface SpeechTranslationItem {
-  languageId: LanguageId;
+export interface VideoTranslatedSegmentPayload {
+  startSec: number;
+  endSec: number;
+  originalText: string;
   translatedText: string;
-  segments: TranscribeSegment[];
 }
 
-export declare function normalizeTargetLanguages(value: unknown): LanguageId[];
-
-export declare function translateSpeechMediaServer(params: {
+export declare function translateLiveVideoAudioServer(params: {
   audioBase64: string;
   mimeType?: string;
-  sourceLanguageHint?: LanguageId | "auto";
-  targetLanguages: LanguageId[];
-  includeTimestamps?: boolean;
-  chunkOffsetSec?: number;
+  targetLanguageLabel: string;
+  batchStartSec?: number;
+  batchEndSec?: number;
   signal?: AbortSignal;
 }): Promise<{
-  sourceTranscript: string;
-  sourceSegments: TranscribeSegment[];
   detectedSourceLanguage: string;
-  translations: SpeechTranslationItem[];
+  segments: VideoTranslatedSegmentPayload[];
 }>;
+
+export declare function analyzeHighAccuracyVideoServer(params: {
+  audioBase64: string;
+  mimeType?: string;
+  targetLanguageLabel: string;
+  chunkOffsetSec?: number;
+  chunkDurationSec?: number;
+  signal?: AbortSignal;
+}): Promise<{
+  detectedSourceLanguage: string;
+  segments: VideoTranslatedSegmentPayload[];
+}>;
+
+export declare function retranslateVideoSegmentsServer(params: {
+  segments: { id: string; originalText: string }[];
+  targetLanguageLabel: string;
+  signal?: AbortSignal;
+}): Promise<{
+  detectedSourceLanguage: string;
+  translations: { id: string; translatedText: string }[];
+}>;
+
+

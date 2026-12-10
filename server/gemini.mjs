@@ -167,8 +167,15 @@ function isModelOnQuotaCooldown(modelName) {
   return true;
 }
 
-function markModelQuotaCooldown(modelName, isDailyQuota) {
-  const durationMs = isDailyQuota ? 10 * 60 * 1000 : 45 * 1000;
+function markModelQuotaCooldown(modelName, isDailyQuota, retryAfterSeconds) {
+  const defaultMs = isDailyQuota ? 10 * 60 * 1000 : 50 * 1000;
+  const durationMs =
+    !isDailyQuota &&
+    typeof retryAfterSeconds === "number" &&
+    Number.isFinite(retryAfterSeconds) &&
+    retryAfterSeconds > 0
+      ? Math.min(180, Math.max(10, Math.ceil(retryAfterSeconds))) * 1000
+      : defaultMs;
   modelQuotaCooldownUntil.set(modelName, Date.now() + durationMs);
 }
 
@@ -324,15 +331,45 @@ function extractErrorDetails(err) {
   const isDailyQuota =
     isQuotaError && /PerDay|FreeTier|retry in \d+h/i.test(rawMessage);
 
-  const retryMatch = rawMessage.match(/Please retry in ([^.\n]+)/i);
-  const retryAfterText = retryMatch ? retryMatch[1].trim() : undefined;
+  const retryMatch = rawMessage.match(
+    /Please retry in\s+([0-9]+(?:\.[0-9]+)?\s*(?:ms|s|m|h)(?:[0-9hms.\s]+)?)/i
+  );
+  let retryAfterText;
+  let retryAfterSeconds;
+
+  if (retryMatch) {
+    const rawWait = retryMatch[1].trim().replace(/\.$/, "");
+    const secOnly = rawWait.match(/^(\d+(?:\.\d+)?)\s*s$/i);
+    if (secOnly) {
+      const secs = Math.max(1, Math.ceil(Number.parseFloat(secOnly[1])));
+      retryAfterSeconds = secs;
+      retryAfterText = `${secs}s`;
+    } else {
+      retryAfterText = rawWait.replace(/\s+/g, "");
+      const hms = rawWait.match(/(?:(\d+)h)?\s*(?:(\d+)m)?\s*(?:(\d+(?:\.\d+)?)s)?/i);
+      if (hms) {
+        const hrs = Number.parseFloat(hms[1] || "0") || 0;
+        const mins = Number.parseFloat(hms[2] || "0") || 0;
+        const secs = Number.parseFloat(hms[3] || "0") || 0;
+        const total = Math.ceil(hrs * 3600 + mins * 60 + secs);
+        if (total > 0) retryAfterSeconds = total;
+      }
+    }
+  }
+
+  const cleanMessage =
+    typeof rawMessage === "string" &&
+    /^\s*<(?:!doctype|html|head|body)/i.test(rawMessage)
+      ? "Upstream AI service returned a temporary error. Please retry."
+      : rawMessage;
 
   return {
     status: status >= 400 && status < 600 ? status : 500,
-    message: rawMessage,
+    message: cleanMessage,
     isQuotaError,
     isDailyQuota,
     retryAfterText,
+    retryAfterSeconds,
   };
 }
 
@@ -365,15 +402,79 @@ async function withRetry(fn, signal, maxAttempts = 2) {
         throw new DOMException("Aborted", "AbortError");
       }
       lastError = err;
-      const { status, isDailyQuota } = extractErrorDetails(err);
-      const retryable = status >= 500 || (status === 429 && !isDailyQuota);
+      const { status, isDailyQuota, retryAfterSeconds } = extractErrorDetails(err);
+      const retryable =
+        status >= 500 ||
+        (status === 429 && !isDailyQuota && typeof retryAfterSeconds === "number" && retryAfterSeconds <= 4);
       if (!retryable || attempt === maxAttempts - 1) {
         throw err;
       }
-      const delayMs = 600 * Math.pow(2, attempt);
+      const delayMs =
+        status === 429 && retryAfterSeconds
+          ? Math.min(4500, Math.ceil(retryAfterSeconds * 1000) + 250)
+          : 600 * Math.pow(2, attempt);
       await new Promise((resolve) => setTimeout(resolve, delayMs));
     }
   }
+  throw lastError;
+}
+
+const FLASH_FALLBACK_MODELS = ["gemini-4-hydrogen", "gemini-3.5-flash-lite"];
+
+async function generateContentWithModelFallback({
+  ai,
+  buildRequest,
+  signal,
+  models = FLASH_FALLBACK_MODELS,
+}) {
+  const readyModels = models.filter((m) => !isModelOnQuotaCooldown(m));
+  const candidateOrder = readyModels.length > 0 ? readyModels : models;
+  let lastError;
+
+  for (let idx = 0; idx < candidateOrder.length; idx++) {
+    const modelName = candidateOrder[idx];
+    if (signal?.aborted) {
+      throw new DOMException("Aborted", "AbortError");
+    }
+
+    try {
+      const request = buildRequest(modelName);
+      return await withRetry(
+        () =>
+          ai.models.generateContent({
+            model: modelName,
+            ...request,
+          }),
+        signal
+      );
+    } catch (err) {
+      if (signal?.aborted || (err instanceof DOMException && err.name === "AbortError")) {
+        throw new DOMException("Aborted", "AbortError");
+      }
+      lastError = err;
+      const details = extractErrorDetails(err);
+      const isNotFoundOrUnsupported =
+        details.status === 404 ||
+        details.status === 400 ||
+        /not found|not supported|ListModels/i.test(details.message);
+
+      if (details.isQuotaError || isNotFoundOrUnsupported) {
+        markModelQuotaCooldown(
+          modelName,
+          details.isDailyQuota || isNotFoundOrUnsupported,
+          details.retryAfterSeconds
+        );
+        if (idx < candidateOrder.length - 1) {
+          continue;
+        }
+      } else if (details.status >= 500 && idx < candidateOrder.length - 1) {
+        continue;
+      }
+
+      throw err;
+    }
+  }
+
   throw lastError;
 }
 
@@ -686,11 +787,22 @@ export function readOptionalString(value, maxLen) {
   return value.slice(0, maxLen);
 }
 
+function toProxySafeHttpStatus(status) {
+  if (status === 403) return 400;
+  if (status === 502 || status === 503 || status === 504) return 500;
+  return status >= 400 && status < 600 ? status : 500;
+}
+
 export function sendJson(res, status, payload) {
   if (res.headersSent || res.writableEnded) return;
-  res.statusCode = status;
+  const safeStatus = status >= 200 && status < 400 ? status : toProxySafeHttpStatus(status);
+  const body =
+    safeStatus !== status && payload && typeof payload === "object" && !("upstreamStatus" in payload)
+      ? { ...payload, upstreamStatus: status }
+      : payload;
+  res.statusCode = safeStatus;
   res.setHeader("Content-Type", "application/json; charset=utf-8");
-  res.end(JSON.stringify(payload));
+  res.end(JSON.stringify(body));
 }
 
 export function sendRouteError(res, err) {
@@ -707,7 +819,10 @@ export function sendRouteError(res, err) {
     });
     return;
   }
-  const message = err instanceof Error ? err.message : "Internal server error";
+  const rawMessage = err instanceof Error ? err.message : "Internal server error";
+  const message = /^\s*<(?:!doctype|html|head|body)/i.test(rawMessage)
+    ? "Internal server error"
+    : rawMessage;
   sendJson(res, 500, { error: message, code: "API_ERROR" });
 }
 
@@ -795,6 +910,50 @@ export async function readJsonBody(req, maxBytes = 1024 * 1024) {
   });
 }
 
+function parseGeminiJsonResponse(rawText, fallbackValue) {
+  const cleaned = String(rawText ?? "")
+    .replace(/^\uFEFF/, "")
+    .trim();
+  if (!cleaned) {
+    if (fallbackValue !== undefined) return fallbackValue;
+    throw new GeminiServerError({
+      message: "The AI model returned an empty response. Please try again.",
+      status: 502,
+      code: "API_ERROR",
+    });
+  }
+
+  try {
+    return JSON.parse(cleaned);
+  } catch {
+    // Strip markdown code fences or extra surrounding text if present
+    const fenceMatch = cleaned.match(/```(?:json)?\s*([\s\S]*?)```/i);
+    if (fenceMatch && fenceMatch[1]) {
+      try {
+        return JSON.parse(fenceMatch[1].trim());
+      } catch {
+        // continue to brace extraction
+      }
+    }
+
+    const firstBrace = cleaned.indexOf("{");
+    const lastBrace = cleaned.lastIndexOf("}");
+    if (firstBrace !== -1 && lastBrace > firstBrace) {
+      try {
+        return JSON.parse(cleaned.slice(firstBrace, lastBrace + 1));
+      } catch {
+        // continue
+      }
+    }
+
+    throw new GeminiServerError({
+      message: "The AI model returned an unexpected response format. Please try again.",
+      status: 502,
+      code: "API_ERROR",
+    });
+  }
+}
+
 export async function translateTextServer(params) {
   try {
     const { ai } = getServerClients();
@@ -823,49 +982,62 @@ export async function translateTextServer(params) {
 
     for (let i = 0; i < chunks.length; i++) {
       const chunkText = chunks[i];
-      const response = await withRetry(
-        () =>
-          ai.models.generateContent({
-            model: "gemini-4-hydrogen",
-            contents: `Translate or adapt the following text into natural, idiomatic ${langInfo.label} using its standard script. Preserve any inline pause markers like [pause:1s] or [pause:2s] verbatim in their natural places, and preserve emotional nuance and paragraph structure for voice-over narration.${
-              langInfo.needsTransliteration
-                ? " Also provide a concise Latin phonetic transliteration."
-                : " Leave transliteration as an empty string."
-            }\n\nText:\n${chunkText}`,
-            config: {
-              abortSignal: params.signal,
-              thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-              responseMimeType: "application/json",
-              responseSchema: {
-                type: Type.OBJECT,
-                properties: {
-                  translatedText: {
-                    type: Type.STRING,
-                    description: "Natural translation in the target language script.",
-                  },
-                  transliteration: {
-                    type: Type.STRING,
-                    description: "Latin phonetic transliteration when applicable, else empty.",
-                  },
-                  detectedSourceLanguage: {
-                    type: Type.STRING,
-                    description: "Detected source language name.",
-                  },
+      const response = await generateContentWithModelFallback({
+        ai,
+        signal: params.signal,
+        buildRequest: (modelName) => ({
+          contents: `Translate or adapt the following text into natural, idiomatic ${langInfo.label} using its standard script. Preserve any inline pause markers like [pause:1s] or [pause:2s] verbatim in their natural places, and preserve emotional nuance and paragraph structure for voice-over narration.${
+            langInfo.needsTransliteration
+              ? " Also provide a concise Latin phonetic transliteration."
+              : " Leave transliteration as an empty string."
+          }\n\nText:\n${chunkText}`,
+          config: {
+            abortSignal: params.signal,
+            ...(modelName === "gemini-4-hydrogen"
+              ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
+              : {}),
+            responseMimeType: "application/json",
+            responseSchema: {
+              type: Type.OBJECT,
+              properties: {
+                translatedText: {
+                  type: Type.STRING,
+                  description: "Natural translation in the target language script.",
                 },
-                required: ["translatedText", "transliteration", "detectedSourceLanguage"],
+                transliteration: {
+                  type: Type.STRING,
+                  description: "Latin phonetic transliteration when applicable, else empty.",
+                },
+                detectedSourceLanguage: {
+                  type: Type.STRING,
+                  description: "Detected source language name.",
+                },
               },
+              required: ["translatedText", "transliteration", "detectedSourceLanguage"],
             },
-          }),
-        params.signal
-      );
+          },
+        }),
+      });
 
-      const raw = (response.text ?? "{}").trim();
-      const parsed = JSON.parse(raw);
+      const parsed = parseGeminiJsonResponse(response.text);
+      const translatedChunk =
+        typeof parsed?.translatedText === "string" ? parsed.translatedText : "";
+      if (!translatedChunk) {
+        throw new GeminiServerError({
+          message: "No translated text was returned by the model.",
+          status: 502,
+          code: "API_ERROR",
+        });
+      }
 
-      translatedParts.push(parsed.translatedText);
+      translatedParts.push(translatedChunk);
       if (i === 0) {
-        detectedLang = parsed.detectedSourceLanguage;
-        firstTransliteration = parsed.transliteration;
+        detectedLang =
+          typeof parsed.detectedSourceLanguage === "string"
+            ? parsed.detectedSourceLanguage
+            : "";
+        firstTransliteration =
+          typeof parsed.transliteration === "string" ? parsed.transliteration : "";
       }
     }
 
@@ -1186,37 +1358,37 @@ export async function polishScriptServer(params) {
     const polishedParts = [];
 
     for (const chunkText of chunks) {
-      const response = await withRetry(
-        () =>
-          ai.models.generateContent({
-            model: "gemini-4-hydrogen",
-            contents: `You are an expert broadcast voice-over script director for ${langInfo.label}.
+      const response = await generateContentWithModelFallback({
+        ai,
+        signal: params.signal,
+        buildRequest: (modelName) => ({
+          contents: `You are an expert broadcast voice-over script director for ${langInfo.label}.
 Target vocal emotion: ${emotionHint}.
 Task: ${goalInstruction}
 
 Return ONLY a JSON object with "polishedText" containing the ready-to-read script chunk.\n\nScript:\n${chunkText}`,
-            config: {
-              abortSignal: params.signal,
-              thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-              responseMimeType: "application/json",
-              responseSchema: {
-                type: Type.OBJECT,
-                properties: {
-                  polishedText: {
-                    type: Type.STRING,
-                    description: "Polished voice-over script preserving any pause or cue tokens.",
-                  },
+          config: {
+            abortSignal: params.signal,
+            ...(modelName === "gemini-4-hydrogen"
+              ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
+              : {}),
+            responseMimeType: "application/json",
+            responseSchema: {
+              type: Type.OBJECT,
+              properties: {
+                polishedText: {
+                  type: Type.STRING,
+                  description: "Polished voice-over script preserving any pause or cue tokens.",
                 },
-                required: ["polishedText"],
               },
+              required: ["polishedText"],
             },
-          }),
-        params.signal
-      );
+          },
+        }),
+      });
 
-      const raw = (response.text ?? "{}").trim();
-      const parsed = JSON.parse(raw);
-      if (parsed.polishedText) {
+      const parsed = parseGeminiJsonResponse(response.text, {});
+      if (typeof parsed?.polishedText === "string" && parsed.polishedText.trim()) {
         polishedParts.push(parsed.polishedText);
       }
     }
@@ -1382,18 +1554,19 @@ export async function transcribeMediaServer(params) {
     };
 
     const callHydrogenFallback = () =>
-      withRetry(
-        () =>
-          ai.models.generateContent({
-            model: "gemini-4-hydrogen",
-            contents: { parts: [mediaPart, promptPart] },
-            config: {
-              abortSignal: params.signal,
-              thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-            },
-          }),
-        params.signal
-      );
+      generateContentWithModelFallback({
+        ai,
+        signal: params.signal,
+        buildRequest: (modelName) => ({
+          contents: { parts: [mediaPart, promptPart] },
+          config: {
+            abortSignal: params.signal,
+            ...(modelName === "gemini-4-hydrogen"
+              ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
+              : {}),
+          },
+        }),
+      });
 
     let response;
     if (isModelOnQuotaCooldown("gemini-3.5-transcribe") || mimeType.startsWith("video/")) {
@@ -1456,143 +1629,636 @@ export async function transcribeMediaServer(params) {
   }
 }
 
-export function normalizeTargetLanguages(value) {
-  if (!Array.isArray(value)) return ["english"];
-  const unique = [];
-  for (const item of value) {
-    if (typeof item === "string" && item in LANGUAGE_GUIDANCE && !unique.includes(item)) {
-      unique.push(item);
-    }
-    if (unique.length >= 12) break;
+function parseFlexibleTimestampSec(rawTs) {
+  const normalized = String(rawTs || "").trim().replace(",", ".");
+  const [hmsPart, msPart] = normalized.split(".");
+  const nums = hmsPart.split(":").map((n) => Number.parseInt(n, 10));
+  if (nums.some((n) => !Number.isFinite(n) || n < 0)) return 0;
+  let total = 0;
+  if (nums.length === 2) {
+    total = nums[0] * 60 + nums[1];
+  } else if (nums.length === 3) {
+    total = nums[0] * 3600 + nums[1] * 60 + nums[2];
+  } else {
+    return 0;
   }
-  return unique.length > 0 ? unique : ["english"];
+  if (msPart) {
+    const msDigits = msPart.slice(0, 3).padEnd(3, "0");
+    const ms = Number.parseInt(msDigits, 10);
+    if (Number.isFinite(ms)) {
+      total += ms / 1000;
+    }
+  }
+  return total;
 }
 
-export async function translateSpeechMediaServer(params) {
-  try {
-    const { ai } = getServerClients();
-    const targetLanguages = normalizeTargetLanguages(params.targetLanguages);
-    const includeTimestamps = Boolean(params.includeTimestamps);
-    const offsetSec =
-      typeof params.chunkOffsetSec === "number" && Number.isFinite(params.chunkOffsetSec)
-        ? Math.max(0, params.chunkOffsetSec)
-        : 0;
+function parseTimedSubtitleCues(rawText, offsetSec, chunkDurationSec) {
+  const lines = String(rawText || "")
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line && !/^WEBVTT$/i.test(line));
 
-    const transcriptResult = await transcribeMediaServer({
-      audioBase64: params.audioBase64,
-      mimeType: params.mimeType,
-      languageHint: params.sourceLanguageHint ?? "auto",
-      mode: includeTimestamps ? "timestamps" : "clean",
-      chunkOffsetSec: offsetSec,
-      signal: params.signal,
-    });
+  const parsed = [];
+  const untimedLines = [];
 
-    const sourceTranscript = (transcriptResult.text ?? "").trim();
-    if (!sourceTranscript) {
-      return {
-        sourceTranscript: "",
-        sourceSegments: [],
-        detectedSourceLanguage: "",
-        translations: targetLanguages.map((langId) => ({
-          languageId: langId,
-          translatedText: "",
-          segments: [],
-        })),
-      };
+  for (const line of lines) {
+    const rangeMatch = line.match(
+      /^\[?(\d{1,2}:\d{2}(?::\d{2})?(?:[.,]\d{1,3})?)\s*(?:-->|–|—|-)\s*(\d{1,2}:\d{2}(?::\d{2})?(?:[.,]\d{1,3})?)\]?\s*(?:-|\|)?\s*(.+)$/
+    );
+    if (rangeMatch) {
+      const s = parseFlexibleTimestampSec(rangeMatch[1]);
+      const e = parseFlexibleTimestampSec(rangeMatch[2]);
+      const text = rangeMatch[3].trim();
+      if (!text) continue;
+      parsed.push({
+        startSec: Math.max(0, offsetSec + s),
+        endSec: e > s ? offsetSec + e : offsetSec + s + 3.0,
+        text,
+      });
+      continue;
     }
 
-    const targetsList = targetLanguages
-      .map((langId) => `- "${langId}": ${LANGUAGE_GUIDANCE[langId].label}`)
-      .join("\n");
+    const singleMatch = line.match(
+      /^\[?(\d{1,2}:\d{2}(?::\d{2})?(?:[.,]\d{1,3})?)\]?\s*(?:-|\|)?\s*(.+)$/
+    );
+    if (singleMatch) {
+      const s = parseFlexibleTimestampSec(singleMatch[1]);
+      const text = singleMatch[2].trim();
+      if (!text) continue;
+      parsed.push({
+        startSec: Math.max(0, offsetSec + s),
+        endSec: -1,
+        text,
+      });
+      continue;
+    }
 
-    const prompt = `You are a professional voice-over and subtitling translator.
-Translate the following spoken transcript naturally and idiomatically into ALL requested target languages below using each language's native script.
-${
-  includeTimestamps
-    ? "CRITICAL: Preserve every leading timestamp token like `[MM:SS]` verbatim at the start of each corresponding line in every translation."
-    : "Preserve natural sentence flow and paragraph breaks."
+    if (!/^\d+$/.test(line)) {
+      untimedLines.push(line);
+    }
+  }
+
+  if (parsed.length === 0 && untimedLines.length > 0) {
+    const totalDur =
+      chunkDurationSec && chunkDurationSec > 1 ? chunkDurationSec : untimedLines.length * 3.5;
+    const step = Math.max(1.8, totalDur / untimedLines.length);
+    return untimedLines.map((text, i) => ({
+      startSec: Number((offsetSec + i * step).toFixed(3)),
+      endSec: Number((offsetSec + Math.min(totalDur, (i + 1) * step)).toFixed(3)),
+      text,
+    }));
+  }
+
+  const maxClipEnd =
+    chunkDurationSec && chunkDurationSec > 0 ? offsetSec + chunkDurationSec : Infinity;
+
+  return parsed.map((cue, idx) => {
+    const startSec = Number(cue.startSec.toFixed(3));
+    const nextStart = parsed[idx + 1]?.startSec;
+    let endSec = cue.endSec;
+
+    if (endSec <= startSec) {
+      if (nextStart && nextStart > startSec) {
+        endSec = Math.min(nextStart - 0.05, startSec + 6);
+      } else {
+        endSec = startSec + Math.min(5, Math.max(2, cue.text.length / 14));
+      }
+    }
+    if (Number.isFinite(maxClipEnd) && endSec > maxClipEnd) {
+      endSec = Math.max(startSec + 0.6, maxClipEnd);
+    }
+    if (nextStart && endSec > nextStart) {
+      endSec = Math.max(startSec + 0.5, nextStart - 0.04);
+    }
+
+    return {
+      startSec,
+      endSec: Number(Math.max(startSec + 0.5, endSec).toFixed(3)),
+      text: cue.text,
+    };
+  });
 }
 
-Target languages (return one object per exact languageId):
-${targetsList}
+function sanitizeTargetLanguageLabel(rawLabel) {
+  if (typeof rawLabel !== "string") return "Arabic";
+  const trimmed = rawLabel.trim().slice(0, 80);
+  if (!trimmed) return "Arabic";
+  if (trimmed in LANGUAGE_GUIDANCE) {
+    return LANGUAGE_GUIDANCE[trimmed].label;
+  }
+  return trimmed;
+}
 
-Source transcript:
-${sourceTranscript}`;
+const ARABIC_SCRIPT_CHARS_RE = /[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF\uFB50-\uFDFF\uFE70-\uFEFF]/;
+const ARABIC_SCRIPT_GLOBAL_RE = /[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF\uFB50-\uFDFF\uFE70-\uFEFF]+(?:\s+[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF\uFB50-\uFDFF\uFE70-\uFEFF]+)*/g;
 
-    const response = await withRetry(
-      () =>
-        ai.models.generateContent({
-          model: "gemini-4-hydrogen",
-          contents: prompt,
-          config: {
-            abortSignal: params.signal,
-            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-            responseMimeType: "application/json",
-            responseSchema: {
-              type: Type.OBJECT,
-              properties: {
-                detectedSourceLanguage: {
-                  type: Type.STRING,
-                  description: "Detected name of the spoken source language.",
-                },
-                translations: {
-                  type: Type.ARRAY,
-                  items: {
-                    type: Type.OBJECT,
-                    properties: {
-                      languageId: {
-                        type: Type.STRING,
-                        description: "Exact languageId from the requested target languages list.",
-                      },
-                      translatedText: {
-                        type: Type.STRING,
-                        description: "Complete natural translation in the target script.",
-                      },
-                    },
-                    required: ["languageId", "translatedText"],
+function targetUsesArabicScript(targetLabel) {
+  const lower = String(targetLabel || "").toLowerCase();
+  if (ARABIC_SCRIPT_CHARS_RE.test(lower)) return true;
+  return [
+    "arabic",
+    "arab",
+    "urdu",
+    "persian",
+    "farsi",
+    "kurdish",
+    "sorani",
+    "pashto",
+    "sindhi",
+    "uyghur",
+    "divehi",
+  ].some((kw) => lower.includes(kw));
+}
+
+function stripStrayArabicWhenNonArabic(text, targetLabel) {
+  const clean = String(text || "").trim();
+  if (!clean || targetUsesArabicScript(targetLabel)) return clean;
+  if (!ARABIC_SCRIPT_CHARS_RE.test(clean)) return clean;
+
+  // Remove parenthetical Arabic annotations like "(مرحبا)" or stray Arabic spans if target text is present
+  const withoutParens = clean.replace(/\s*\([^)]*[\u0600-\u06FF][^)]*\)/g, "");
+  const withoutArabic = withoutParens.replace(ARABIC_SCRIPT_GLOBAL_RE, " ").replace(/\s{2,}/g, " ").trim();
+  return withoutArabic.length > 0 ? withoutArabic : clean;
+}
+
+async function translateVideoSentencesWithHydrogen({
+  ai,
+  items,
+  targetLanguageLabel,
+  signal,
+}) {
+  if (!items.length) {
+    return { detectedSourceLanguage: "", translationsByKey: new Map() };
+  }
+
+  const safeTarget = sanitizeTargetLanguageLabel(targetLanguageLabel);
+  const allowArabicScript = targetUsesArabicScript(safeTarget);
+  const purityInstruction = allowArabicScript
+    ? `- Output every translation strictly in "${safeTarget}".`
+    : `- STRICT LANGUAGE PURITY: Output every translation EXCLUSIVELY in "${safeTarget}". Do NOT include any Arabic letters, Arabic translations, or bilingual notes.`;
+  const BATCH_SIZE = 70;
+  let detectedSourceLanguage = "";
+  const translationsByKey = new Map();
+
+  for (let start = 0; start < items.length; start += BATCH_SIZE) {
+    const slice = items.slice(start, start + BATCH_SIZE);
+    const payload = slice.map((item, offset) => ({
+      index: offset,
+      text: item.text,
+    }));
+
+    const response = await generateContentWithModelFallback({
+      ai,
+      signal,
+      buildRequest: (modelName) => ({
+        contents: `You are an expert real-time speech translator for video playback.
+1. Automatically detect the primary original spoken language of the sentences below and return its name concisely (e.g., "English", "Arabic", "Turkish", "French", "Spanish").
+2. Translate EVERY item cleanly into natural, fluent, easy-to-read "${safeTarget}" using its standard script.
+- Keep the exact same "index" values and item count (${payload.length} items).
+- Preserve spoken nuance concisely without commentary, notes, or parentheses.
+${purityInstruction}
+- If a line is already in "${safeTarget}", refine or preserve it cleanly in "${safeTarget}".
+
+Sentences JSON:
+${JSON.stringify(payload)}`,
+        config: {
+          abortSignal: signal,
+          ...(modelName === "gemini-4-hydrogen"
+            ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
+            : {}),
+          responseMimeType: "application/json",
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              detectedSourceLanguage: {
+                type: Type.STRING,
+                description: "Detected original spoken language name.",
+              },
+              translations: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    index: { type: Type.NUMBER },
+                    text: { type: Type.STRING },
                   },
+                  required: ["index", "text"],
                 },
               },
-              required: ["detectedSourceLanguage", "translations"],
             },
+            required: ["detectedSourceLanguage", "translations"],
           },
-        }),
-      params.signal
-    );
+        },
+      }),
+    });
 
-    const rawJson = (response.text ?? "{}").trim();
-    const parsedJson = JSON.parse(rawJson);
-    const returnedMap = new Map();
-    if (Array.isArray(parsedJson.translations)) {
-      for (const entry of parsedJson.translations) {
-        if (entry && typeof entry.languageId === "string" && typeof entry.translatedText === "string") {
-          returnedMap.set(entry.languageId, entry.translatedText.trim());
+    const parsed = parseGeminiJsonResponse(response.text, {});
+    if (!detectedSourceLanguage && typeof parsed.detectedSourceLanguage === "string") {
+      detectedSourceLanguage = parsed.detectedSourceLanguage.trim();
+    }
+
+    if (Array.isArray(parsed.translations)) {
+      for (const row of parsed.translations) {
+        if (
+          row &&
+          typeof row.index === "number" &&
+          typeof row.text === "string" &&
+          row.text.trim() &&
+          slice[row.index]
+        ) {
+          translationsByKey.set(
+            slice[row.index].key,
+            stripStrayArabicWhenNonArabic(row.text.trim(), safeTarget)
+          );
         }
       }
     }
+  }
 
-    const translations = targetLanguages.map((langId) => {
-      const translatedText = returnedMap.get(langId) ?? "";
-      const segments = includeTimestamps && translatedText
-        ? parseTranscriptSegmentsFromText(translatedText, 0, "timestamps").segments
-        : [];
-      return {
-        languageId: langId,
-        translatedText,
-        segments,
-      };
+  return {
+    detectedSourceLanguage,
+    translationsByKey,
+  };
+}
+
+export async function translateLiveVideoAudioServer(params) {
+  try {
+    const { ai } = getServerClients();
+    const cleanBase64 = typeof params.audioBase64 === "string" ? params.audioBase64.trim() : "";
+    if (!cleanBase64) {
+      throw new GeminiServerError({
+        message: "Video audio data is required for live translation.",
+        status: 400,
+        code: "API_ERROR",
+      });
+    }
+    if (cleanBase64.length > MAX_TRANSCRIBE_BASE64_CHARS) {
+      throw new GeminiServerError({
+        message: "Audio batch exceeds the maximum supported size.",
+        status: 413,
+        code: "API_ERROR",
+      });
+    }
+
+    const rawMime = (params.mimeType || "audio/wav").toLowerCase().split(";")[0].trim();
+    const mimeType = ALLOWED_TRANSCRIBE_MIMES.has(rawMime) ? rawMime : "audio/wav";
+    const batchStartSec =
+      typeof params.batchStartSec === "number" && Number.isFinite(params.batchStartSec)
+        ? Math.max(0, params.batchStartSec)
+        : 0;
+    const rawBatchEnd =
+      typeof params.batchEndSec === "number" && Number.isFinite(params.batchEndSec)
+        ? params.batchEndSec
+        : batchStartSec + 4;
+    const batchDuration = Math.max(0.5, Math.min(30, rawBatchEnd - batchStartSec));
+    const safeTarget = sanitizeTargetLanguageLabel(params.targetLanguageLabel);
+
+    const response = await generateContentWithModelFallback({
+      ai,
+      signal: params.signal,
+      buildRequest: (modelName) => ({
+        contents: {
+          parts: [
+            {
+              inlineData: {
+                mimeType,
+                data: cleanBase64,
+              },
+            },
+            {
+              text: `Listen closely to this ${batchDuration.toFixed(
+                1
+              )}-second video audio segment.
+1. Automatically detect the spoken language of the speaker(s) (return concisely, e.g., "English", "Arabic", "Turkish").
+2. Transcribe ONLY actual human speech into short natural sentence/clause segments with startOffsetSec and endOffsetSec relative to the start of this clip (0 to ${batchDuration.toFixed(
+                1
+              )} seconds), and translate each segment naturally into "${safeTarget}" using its standard script.
+${targetUsesArabicScript(safeTarget) ? "" : `3. STRICT LANGUAGE PURITY: Output translatedText EXCLUSIVELY in "${safeTarget}". NEVER include Arabic letters, Arabic words, or bilingual explanations inside translatedText.\n`}4. CRITICAL: If this segment contains only silence, background music, sound effects, or unintelligible noise with no spoken words, return detectedSourceLanguage="" and an empty segments array []. Never invent words.`,
+            },
+          ],
+        },
+        config: {
+          abortSignal: params.signal,
+          ...(modelName === "gemini-4-hydrogen"
+            ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
+            : {}),
+          responseMimeType: "application/json",
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              detectedSourceLanguage: {
+                type: Type.STRING,
+                description: "Auto-detected spoken language name or empty if silent.",
+              },
+              segments: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    startOffsetSec: { type: Type.NUMBER },
+                    endOffsetSec: { type: Type.NUMBER },
+                    originalText: { type: Type.STRING },
+                    translatedText: { type: Type.STRING },
+                  },
+                  required: [
+                    "startOffsetSec",
+                    "endOffsetSec",
+                    "originalText",
+                    "translatedText",
+                  ],
+                },
+              },
+            },
+            required: ["detectedSourceLanguage", "segments"],
+          },
+        },
+      }),
     });
 
+    const parsed = parseGeminiJsonResponse(response.text, {});
+    const detectedSourceLanguage =
+      typeof parsed.detectedSourceLanguage === "string"
+        ? parsed.detectedSourceLanguage.trim()
+        : "";
+
+    const outSegments = [];
+    if (Array.isArray(parsed.segments)) {
+      for (const seg of parsed.segments) {
+        if (!seg || typeof seg !== "object") continue;
+        const orig = typeof seg.originalText === "string" ? seg.originalText.trim() : "";
+        const rawTrans = typeof seg.translatedText === "string" ? seg.translatedText.trim() : orig;
+        const trans = stripStrayArabicWhenNonArabic(rawTrans, safeTarget);
+        if (!orig && !trans) continue;
+
+        const relStart =
+          typeof seg.startOffsetSec === "number" && Number.isFinite(seg.startOffsetSec)
+            ? Math.max(0, Math.min(batchDuration - 0.1, seg.startOffsetSec))
+            : 0;
+        const relEndRaw =
+          typeof seg.endOffsetSec === "number" && Number.isFinite(seg.endOffsetSec)
+            ? Math.max(relStart + 0.5, Math.min(batchDuration + 0.4, seg.endOffsetSec))
+            : Math.min(batchDuration, relStart + 2.5);
+
+        outSegments.push({
+          startSec: Number((batchStartSec + relStart).toFixed(3)),
+          endSec: Number((batchStartSec + relEndRaw).toFixed(3)),
+          originalText: orig || trans,
+          translatedText: trans || orig,
+        });
+      }
+    }
+
     return {
-      sourceTranscript,
-      sourceSegments: transcriptResult.segments ?? [],
-      detectedSourceLanguage:
-        typeof parsedJson.detectedSourceLanguage === "string"
-          ? parsedJson.detectedSourceLanguage
-          : "",
-      translations,
+      detectedSourceLanguage,
+      segments: outSegments,
     };
   } catch (err) {
     rethrowNormalizedError(err);
   }
 }
+
+export async function analyzeHighAccuracyVideoServer(params) {
+  try {
+    const { ai, ttsAi } = getServerClients();
+    const cleanBase64 = typeof params.audioBase64 === "string" ? params.audioBase64.trim() : "";
+    if (!cleanBase64) {
+      throw new GeminiServerError({
+        message: "Video audio data is required for high-accuracy analysis.",
+        status: 400,
+        code: "API_ERROR",
+      });
+    }
+    if (cleanBase64.length > MAX_TRANSCRIBE_BASE64_CHARS) {
+      throw new GeminiServerError({
+        message: "Media chunk exceeds the maximum supported size.",
+        status: 413,
+        code: "API_ERROR",
+      });
+    }
+
+    const rawMime = (params.mimeType || "audio/wav").toLowerCase().split(";")[0].trim();
+    const mimeType = ALLOWED_TRANSCRIBE_MIMES.has(rawMime) ? rawMime : "audio/wav";
+    const offsetSec =
+      typeof params.chunkOffsetSec === "number" && Number.isFinite(params.chunkOffsetSec)
+        ? Math.max(0, params.chunkOffsetSec)
+        : 0;
+    const chunkDurationSec =
+      typeof params.chunkDurationSec === "number" && Number.isFinite(params.chunkDurationSec)
+        ? Math.max(0, params.chunkDurationSec)
+        : 0;
+
+    const mediaPart = {
+      inlineData: {
+        mimeType,
+        data: cleanBase64,
+      },
+    };
+    const promptPart = {
+      text: `Automatically detect the spoken language and transcribe EVERY spoken sentence/clause verbatim in its original language and native script with precise start and end timestamps.
+Format EVERY line strictly as:
+[MM:SS.mmm --> MM:SS.mmm] spoken sentence
+Use clip-relative timestamps starting at 00:00.000, avoid overlapping ranges, and output ONLY timed lines with no commentary. If there is no speech in this clip, return empty output.`,
+    };
+
+    const safeTarget = sanitizeTargetLanguageLabel(params.targetLanguageLabel);
+
+    const runSinglePassTranscribeAndTranslate = async () => {
+      const clipDurLabel =
+        chunkDurationSec > 0 ? `${chunkDurationSec.toFixed(1)}-second ` : "";
+      const fallbackRes = await generateContentWithModelFallback({
+        ai,
+        signal: params.signal,
+        buildRequest: (modelName) => ({
+          contents: {
+            parts: [
+              mediaPart,
+              {
+                text: `Listen carefully to this ${clipDurLabel}audio clip.
+1. Automatically detect the spoken language of the speaker(s) (return concisely, e.g., "English", "Arabic", "Turkish").
+2. Break EVERY spoken sentence/clause into sequential timed segments with clip-relative timestamps startOffsetSec and endOffsetSec (starting from 0), include verbatim originalText in its native script, and translate each segment naturally into "${safeTarget}" in translatedText.
+${targetUsesArabicScript(safeTarget) ? "" : `3. STRICT LANGUAGE PURITY: Output translatedText EXCLUSIVELY in "${safeTarget}". NEVER include Arabic letters or bilingual Arabic notes inside translatedText.\n`}4. Avoid overlapping timestamps. If there is no spoken speech, return detectedSourceLanguage="" and segments=[].`,
+              },
+            ],
+          },
+          config: {
+            abortSignal: params.signal,
+            ...(modelName === "gemini-4-hydrogen"
+              ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
+              : {}),
+            responseMimeType: "application/json",
+            responseSchema: {
+              type: Type.OBJECT,
+              properties: {
+                detectedSourceLanguage: { type: Type.STRING },
+                segments: {
+                  type: Type.ARRAY,
+                  items: {
+                    type: Type.OBJECT,
+                    properties: {
+                      startOffsetSec: { type: Type.NUMBER },
+                      endOffsetSec: { type: Type.NUMBER },
+                      originalText: { type: Type.STRING },
+                      translatedText: { type: Type.STRING },
+                    },
+                    required: [
+                      "startOffsetSec",
+                      "endOffsetSec",
+                      "originalText",
+                      "translatedText",
+                    ],
+                  },
+                },
+              },
+              required: ["detectedSourceLanguage", "segments"],
+            },
+          },
+        }),
+      });
+
+      const parsedJson = parseGeminiJsonResponse(fallbackRes.text, {});
+      const detectedLang =
+        typeof parsedJson.detectedSourceLanguage === "string"
+          ? parsedJson.detectedSourceLanguage.trim()
+          : "";
+      const items = [];
+      if (Array.isArray(parsedJson.segments)) {
+        for (const s of parsedJson.segments) {
+          if (!s || typeof s !== "object") continue;
+          const orig = typeof s.originalText === "string" ? s.originalText.trim() : "";
+          const rawTrans = typeof s.translatedText === "string" ? s.translatedText.trim() : orig;
+          const trans = stripStrayArabicWhenNonArabic(rawTrans, safeTarget);
+          if (!orig && !trans) continue;
+          const relStart =
+            typeof s.startOffsetSec === "number" && Number.isFinite(s.startOffsetSec)
+              ? Math.max(0, s.startOffsetSec)
+              : 0;
+          const relEnd =
+            typeof s.endOffsetSec === "number" && Number.isFinite(s.endOffsetSec)
+              ? Math.max(relStart + 0.5, s.endOffsetSec)
+              : relStart + 2.5;
+          items.push({
+            startSec: Number((offsetSec + relStart).toFixed(3)),
+            endSec: Number((offsetSec + relEnd).toFixed(3)),
+            originalText: orig || trans,
+            translatedText: trans || orig,
+          });
+        }
+      }
+      return { detectedSourceLanguage: detectedLang, segments: items };
+    };
+
+    if (isModelOnQuotaCooldown("gemini-3.5-transcribe") || mimeType.startsWith("video/")) {
+      return await runSinglePassTranscribeAndTranslate();
+    }
+
+    let response;
+    try {
+      response = await withRetry(
+        () =>
+          ttsAi.models.generateContent({
+            model: "gemini-3.5-transcribe",
+            contents: { parts: [mediaPart, promptPart] },
+            config: {
+              abortSignal: params.signal,
+            },
+          }),
+        params.signal
+      );
+    } catch (err) {
+      if (params.signal?.aborted || (err instanceof DOMException && err.name === "AbortError")) {
+        throw new DOMException("Aborted", "AbortError");
+      }
+      const parsed = extractErrorDetails(err);
+      const isNotFoundOrUnsupported =
+        parsed.status === 404 ||
+        parsed.status === 400 ||
+        /not found|not supported|ListModels/i.test(parsed.message);
+
+      if (parsed.isQuotaError || isNotFoundOrUnsupported) {
+        markModelQuotaCooldown(
+          "gemini-3.5-transcribe",
+          parsed.isDailyQuota || isNotFoundOrUnsupported,
+          parsed.retryAfterSeconds
+        );
+        return await runSinglePassTranscribeAndTranslate();
+      }
+      throw err;
+    }
+
+    const rawTranscript = (response.text ?? "").trim();
+    const timedCues = parseTimedSubtitleCues(rawTranscript, offsetSec, chunkDurationSec);
+    if (timedCues.length === 0) {
+      return {
+        detectedSourceLanguage: "",
+        segments: [],
+      };
+    }
+
+    const { detectedSourceLanguage, translationsByKey } =
+      await translateVideoSentencesWithHydrogen({
+        ai,
+        items: timedCues.map((cue, idx) => ({
+          key: String(idx),
+          text: cue.text,
+        })),
+        targetLanguageLabel: params.targetLanguageLabel,
+        signal: params.signal,
+      });
+
+    return {
+      detectedSourceLanguage,
+      segments: timedCues.map((cue, idx) => ({
+        startSec: cue.startSec,
+        endSec: cue.endSec,
+        originalText: cue.text,
+        translatedText: translationsByKey.get(String(idx)) ?? cue.text,
+      })),
+    };
+  } catch (err) {
+    rethrowNormalizedError(err);
+  }
+}
+
+export async function retranslateVideoSegmentsServer(params) {
+  try {
+    const { ai } = getServerClients();
+    const input = Array.isArray(params.segments) ? params.segments : [];
+    const items = [];
+    for (const seg of input) {
+      if (!seg || typeof seg !== "object") continue;
+      const id = typeof seg.id === "string" ? seg.id.trim().slice(0, 80) : "";
+      const text = typeof seg.originalText === "string" ? seg.originalText.trim().slice(0, 1200) : "";
+      if (!id || !text) continue;
+      items.push({ key: id, text });
+      if (items.length >= 400) break;
+    }
+
+    if (items.length === 0) {
+      throw new GeminiServerError({
+        message: "At least one speech segment is required for translation.",
+        status: 400,
+        code: "API_ERROR",
+      });
+    }
+
+    const { detectedSourceLanguage, translationsByKey } =
+      await translateVideoSentencesWithHydrogen({
+        ai,
+        items,
+        targetLanguageLabel: params.targetLanguageLabel,
+        signal: params.signal,
+      });
+
+    return {
+      detectedSourceLanguage,
+      translations: items.map((item) => ({
+        id: item.key,
+        translatedText: translationsByKey.get(item.key) ?? item.text,
+      })),
+    };
+  } catch (err) {
+    rethrowNormalizedError(err);
+  }
+}
+
+
